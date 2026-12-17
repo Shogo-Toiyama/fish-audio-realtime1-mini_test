@@ -27,16 +27,10 @@ import aiohttp
 from .audio import AGENT_RATE, CALLER_RATE, CallerAudio, wav_base64
 from .clients import Speech, Thinker, TurnDetector
 from .config import Settings
-from .speech import DEFAULT_EMOTION, EMOTIONS, TAG_LIST, LiveText, Segment, SegmentBuilder
+from .prompts import DEFAULT_PERSONA, MAX_PERSONA_CHARS, system_prompt
+from .speech import DEFAULT_EMOTION, EMOTIONS, LiveText, Segment, SegmentBuilder
 
 log = logging.getLogger("backend.session")
-
-SYSTEM_PROMPT = f"""You are a friendly voice assistant on a phone call. You hear the caller's voice directly.
-Keep replies short and conversational (one to three sentences) unless the caller asks for something long.
-Listen to how the caller sounds (tone, energy, hesitation), not only to what they say, and answer with a fitting emotion.
-Start EVERY sentence with exactly one emotion tag in square brackets, chosen from: {TAG_LIST}.
-Example: [empathetic] Oh no, I'm sorry to hear that. [calm] Let's figure it out together.
-Never write anything else in square brackets, and never use emojis, lists or markdown: everything you write is spoken aloud."""
 
 class Output(Protocol):
     async def audio(self, pcm: bytes) -> None:
@@ -100,6 +94,7 @@ class Session:
         self.played_ms = 0.0  # agent audio the client has played
         self.tick_task: asyncio.Task | None = None
         self.closed = False
+        self.system_prompt = system_prompt(DEFAULT_PERSONA)
 
     # ----------------------------------------------------------------- lifecycle
 
@@ -120,6 +115,17 @@ class Session:
             await self.atd.close()
 
     # ------------------------------------------------------------- client input
+
+    async def set_persona(self, persona: str) -> None:
+        """Replace the persona part of the system prompt; it applies from the next reply."""
+        persona = str(persona).strip()
+        if len(persona) > MAX_PERSONA_CHARS:
+            await self.output.event({"type": "error", "where": "prompt",
+                                     "message": f"prompt too long ({len(persona)} > {MAX_PERSONA_CHARS} characters)"})
+            return
+        self.system_prompt = system_prompt(persona)
+        await self.output.event({"type": "prompt", "persona": persona or DEFAULT_PERSONA,
+                                 "chars": len(self.system_prompt)})
 
     async def push_audio(self, pcm: bytes) -> None:
         """Caller audio: 16 kHz mono PCM16, in order, without gaps."""
@@ -384,7 +390,7 @@ class Session:
                 break
             budget_s -= seconds
             kept.insert(0, turn)
-        messages: list[dict] = [{"role": "system", "content": SYSTEM_PROMPT}]
+        messages: list[dict] = [{"role": "system", "content": self.system_prompt}]
         for turn in kept:
             messages.append(_audio_message(turn.user_pcm))
             if turn.assistant:

@@ -129,6 +129,11 @@ function onEvent(ev) {
       break;
     case "tick":
       break;
+    case "prompt":
+      prompt.applied = prompt.sent;
+      logLine(`system prompt applied (${ev.chars} characters with the output rules)`);
+      markPrompt();
+      break;
     case "turn":
       logLine(`${ev.event}${ev.how ? ` (${ev.how})` : ""}${ev.trigger ? ` (${ev.trigger})` : ""} @ ${ev.end_ms} ms`);
       if (ev.event === "turn_start") {
@@ -210,6 +215,68 @@ function onEvent(ev) {
   }
 }
 
+// ---------------------------------------------------------------- system prompt
+// The persona text is the editable part of the system prompt; the backend appends the output rules.
+const prompt = { presets: [], applied: null, sent: null };
+
+function currentPreset() { return prompt.presets.find((p) => p.id === $("preset").value); }
+
+function markPrompt() {
+  const text = $("persona").value.trim();
+  const dirty = prompt.applied !== null && text !== prompt.applied;
+  const preset = currentPreset();
+  const edited = preset && text !== preset.persona.trim();
+  $("promptStatus").className = `note${dirty ? " dirty" : ""}`;
+  $("promptStatus").textContent = [
+    edited ? "edited" : "",
+    dirty ? "not applied yet" : (prompt.applied !== null ? "applied to this call" : "used when the call starts"),
+  ].filter(Boolean).join(" · ");
+}
+
+function savePrompt() {
+  localStorage.setItem("promptPreset", $("preset").value);
+  localStorage.setItem(`promptText:${$("preset").value}`, $("persona").value);
+}
+
+function sendPrompt() {
+  savePrompt();
+  if (call.ws && call.ws.readyState === WebSocket.OPEN) {
+    prompt.sent = $("persona").value.trim();
+    call.ws.send(JSON.stringify({ type: "prompt", persona: prompt.sent }));
+  }
+  markPrompt();
+}
+
+async function loadPrompts() {
+  const data = await (await fetch("/api/prompts")).json();
+  prompt.presets = data.presets;
+  $("persona").maxLength = data.max_chars;
+  $("outputRules").textContent = data.output_rules;
+  $("preset").innerHTML = "";
+  for (const p of data.presets) $("preset").append(new Option(p.name, p.id));
+  const saved = localStorage.getItem("promptPreset");
+  if (saved && data.presets.some((p) => p.id === saved)) $("preset").value = saved;
+  showPreset();
+}
+
+function showPreset() {
+  const preset = currentPreset();
+  if (!preset) return;
+  $("persona").value = localStorage.getItem(`promptText:${preset.id}`) ?? preset.persona;
+  markPrompt();
+}
+
+$("preset").onchange = () => { localStorage.setItem("promptPreset", $("preset").value); showPreset(); };
+$("persona").oninput = () => { savePrompt(); markPrompt(); };
+$("applyPrompt").onclick = sendPrompt;
+$("resetPrompt").onclick = () => {
+  const preset = currentPreset();
+  if (!preset) return;
+  $("persona").value = preset.persona;
+  localStorage.removeItem(`promptText:${preset.id}`);
+  markPrompt();
+};
+
 async function connect() {
   $("connect").disabled = true;
   try {
@@ -225,6 +292,7 @@ async function connect() {
       if (event.data instanceof ArrayBuffer) playAgent(event.data);
       else onEvent(JSON.parse(event.data));
     };
+    ws.onopen = () => sendPrompt();
     ws.onclose = () => { logLine("call ended"); hangup(); };
     ws.onerror = () => logLine("WebSocket error", "error");
     $("hangup").disabled = false;
@@ -241,6 +309,8 @@ async function hangup() {
   call.ready = false;
   if (call.wakeAbort) { call.wakeAbort.abort(); call.wakeAbort = null; }
   if (call.ws) { const ws = call.ws; call.ws = null; ws.onclose = null; ws.close(); }
+  prompt.applied = null;
+  markPrompt();
   if (call.stream) call.stream.getTracks().forEach((t) => t.stop());
   for (const ctx of [call.micCtx, call.playerCtx]) if (ctx) await ctx.close().catch(() => {});
   Object.assign(call, { micCtx: null, playerCtx: null, stream: null, capture: null, player: null });
@@ -268,3 +338,4 @@ async function hangup() {
 $("connect").onclick = connect;
 $("hangup").onclick = hangup;
 loadConfig().catch(() => {});
+loadPrompts().catch((err) => logLine(`cannot load prompts: ${err.message}`, "error"));

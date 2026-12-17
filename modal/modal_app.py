@@ -31,6 +31,10 @@ SGLANG_OMNI_COMMIT = "8bacdd22fee93243f64ebc17389e6ec92b9c7089"
 FISH_REALTIME_COMMIT = "d87f9aa37c682f95fe477548022e797d77189f22"
 PATCHES_DIR = Path(__file__).resolve().parent / "patches"
 THINKER_STREAMING_PATCH = "sglang-omni-fish-thinker-streaming.patch"
+# Hidden <think> reasoning before each reply. thinker.yaml ships with it off; the server keeps only the
+# text after </think>, so the thinking is never spoken, but it delays the first audio. Server-wide only:
+# the request schema has no per-request switch. Changing it needs a redeploy and a new snapshot.
+THINKER_ENABLE_THINKING = False
 
 MODEL_SPECS = {
     "realtime1-mini-atd": {
@@ -279,6 +283,8 @@ class ThinkerServer:
             "--port",
             "8003",
         ]
+        if THINKER_ENABLE_THINKING:  # added only when on, so the default launch stays exactly as verified
+            cmd += ["--thinker.factory.enable_thinking", "true"]
         print("Starting Thinker on :8003 ...")
         self._proc = subprocess.Popen(cmd, cwd=SGLANG_OMNI_DIR, env=env)
         _wait_http_ok("http://127.0.0.1:8003/v1/models", self._proc, "thinker", timeout_sec=600)

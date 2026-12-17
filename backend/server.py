@@ -6,9 +6,10 @@
 WebSocket ``/ws`` protocol
   browser -> server  binary: caller audio, 16 kHz mono PCM16 (any frame size, in order)
                      text:   {"type": "played", "ms": <agent audio played in total, ms>}
+                             {"type": "prompt", "persona": <system prompt persona>} (applies from the next reply)
   server -> browser  binary: agent audio, 24 kHz mono PCM16, to be queued for playback
                      text:   {"type": "flush"} (stop playback now) and events: tick, turn, reply_start,
-                             segment, barge_in, metrics, error, ready
+                             segment, barge_in, metrics, prompt, error, ready
 """
 
 from __future__ import annotations
@@ -25,6 +26,7 @@ from aiohttp import WSMsgType, web
 
 from .clients import SERVICE_HEALTH, stop_modal_containers, wake_one, wake_up
 from .config import Settings
+from .prompts import MAX_PERSONA_CHARS, OUTPUT_RULES, PRESETS
 from .session import Session
 
 log = logging.getLogger("backend.server")
@@ -67,6 +69,11 @@ async def config(request: web.Request) -> web.Response:
     settings: Settings = request.app["settings"]
     return web.json_response({"fake": request.app["fake"], "voice": settings.tts_voice,
                               "language": settings.tts_language})
+
+
+async def prompts(_request: web.Request) -> web.Response:
+    """Persona presets for the frontend, and the output rules the backend always appends."""
+    return web.json_response({"presets": PRESETS, "output_rules": OUTPUT_RULES, "max_chars": MAX_PERSONA_CHARS})
 
 
 async def wake(request: web.Request) -> web.Response:
@@ -129,6 +136,8 @@ async def websocket(request: web.Request) -> web.WebSocketResponse:
                 data = json.loads(message.data)
                 if data.get("type") == "played":
                     await session.played(float(data.get("ms", 0)))
+                elif data.get("type") == "prompt":
+                    await session.set_persona(data.get("persona", ""))
             elif message.type == WSMsgType.ERROR:
                 break
     finally:
@@ -159,6 +168,7 @@ def make_app(
     app.add_routes([
         web.get("/", index),
         web.get("/api/config", config),
+        web.get("/api/prompts", prompts),
         web.post("/api/wake", wake),
         web.post("/api/wake/{name}", wake),
         web.post("/api/hangup", hangup),

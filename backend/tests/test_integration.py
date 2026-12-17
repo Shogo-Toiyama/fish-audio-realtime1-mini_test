@@ -311,3 +311,42 @@ def test_live_tts_receives_text_before_sentence_end(tmp_path, monkeypatch):
     assert "".join(pieces).split() == "Hi there, it's great to hear from you! What can I do for you today?".split()
     assert not state.tts_requests
 
+
+def test_prompt_presets_and_switch(tmp_path):
+    from backend.prompts import DEFAULT_PERSONA, OUTPUT_RULES, PRESETS
+
+    async def scenario(b: Browser) -> None:
+        await b.say(silence(0.64) + speech(1.0) + silence(1.0))
+        await b.wait_for("metrics", reply=1)
+        await b.ws.send_str(json.dumps({"type": "prompt", "persona": "You are a pirate tutor."}))
+        await b.wait_for("prompt")
+        await b.ws.send_str(json.dumps({"type": "prompt", "persona": "x" * 9000}))
+        await b.wait_for("error", where="prompt")
+        await b.say(speech(1.0) + silence(1.0))
+        await b.wait_for("metrics", reply=2)
+
+    state = asyncio.run(call(scenario, tmp_path))
+    first = state.thinker_requests[0]["messages"][0]["content"]
+    second = state.thinker_requests[1]["messages"][0]["content"]
+    assert first.startswith(DEFAULT_PERSONA) and first.endswith(OUTPUT_RULES)
+    assert second == "You are a pirate tutor.\n\n" + OUTPUT_RULES  # the too-long prompt was refused
+    assert PRESETS[0]["id"] == "expert" and PRESETS[0]["persona"] == DEFAULT_PERSONA
+
+
+def test_prompts_endpoint(tmp_path):
+    async def run() -> dict:
+        runner = web.AppRunner(make_app(Settings(), fake=True, runs=tmp_path))
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        try:
+            async with aiohttp.ClientSession() as http:
+                async with http.get(f"http://127.0.0.1:{port}/api/prompts") as resp:
+                    return await resp.json()
+        finally:
+            await runner.cleanup()
+
+    data = asyncio.run(run())
+    assert [p["id"] for p in data["presets"]] == ["expert", "casual"]
+    assert "[neutral]" in data["output_rules"] and data["max_chars"] == 8000
