@@ -1,0 +1,245 @@
+// Voice-agent client: microphone -> backend WebSocket (16 kHz PCM16), agent audio <- backend (24 kHz PCM16).
+"use strict";
+
+const $ = (id) => document.getElementById(id);
+const call = { ws: null, micCtx: null, playerCtx: null, stream: null, capture: null, player: null, ready: false };
+const replies = new Map(); // reply number -> { el, segments: [] }
+let youTurn = null;
+
+function setState(text) { $("state").textContent = text; }
+
+function logLine(text, cls) {
+  const line = document.createElement("div");
+  if (cls) line.className = cls;
+  line.textContent = `${new Date().toLocaleTimeString()}  ${text}`;
+  $("log").prepend(line);
+}
+
+function service(name, status, text) {
+  $(`dot-${name}`).className = `dot ${status}`;
+  $(`svc-${name}`).textContent = text;
+}
+
+function addTurn(kind, label) {
+  const el = document.createElement("div");
+  el.className = `turn ${kind}`;
+  el.innerHTML = `<div class="who"></div><div class="body"></div>`;
+  el.querySelector(".who").textContent = label;
+  $("transcript").append(el);
+  $("transcript").scrollTop = $("transcript").scrollHeight;
+  return el;
+}
+
+function level(el, rms) { el.style.width = `${Math.min(100, Math.sqrt(rms) * 220)}%`; }
+
+async function loadConfig() {
+  const config = await (await fetch("/api/config")).json();
+  $("mode").textContent = config.fake ? "FAKE services (no Modal)" : "Modal services";
+  $("mode").className = `badge ${config.fake ? "fake" : "real"}`;
+  $("costNote").textContent = config.fake
+    ? "Local fakes: tones instead of speech, loudness instead of turn detection."
+    : "Start call wakes the Modal services. They bill while running and stop ~5 min after the last use.";
+  return config;
+}
+
+// Each service is woken and shown on its own, so a slow cold start (Thinker, or a snapshot build) does not hide the others.
+function wake() {
+  for (const name of ["atd", "thinker", "tts"]) wakeOne(name);
+}
+
+async function wakeOne(name) {
+  const t0 = performance.now();
+  const timer = setInterval(() => {
+    service(name, "wait", `starting… ${Math.round((performance.now() - t0) / 1000)} s`);
+  }, 1000);
+  service(name, "wait", "starting… 0 s");
+  try {
+    const result = await (await fetch(`/api/wake/${name}`, { method: "POST" })).json();
+    if (!result.ok) throw new Error(result.error);
+    service(name, "ok", `ready (answered after ${result.seconds[name]} s)`);
+  } catch (err) {
+    service(name, "bad", "not reachable");
+    logLine(`${name} wake failed: ${err.message}`, "error");
+  } finally {
+    clearInterval(timer);
+  }
+}
+
+async function startAudio() {
+  call.micCtx = new AudioContext({ sampleRate: 16000 });
+  call.playerCtx = new AudioContext({ sampleRate: 24000 });
+  await call.micCtx.audioWorklet.addModule("/static/capture-worklet.js");
+  await call.playerCtx.audioWorklet.addModule("/static/player-worklet.js");
+  call.stream = await navigator.mediaDevices.getUserMedia({
+    audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+  });
+  const source = call.micCtx.createMediaStreamSource(call.stream);
+  call.capture = new AudioWorkletNode(call.micCtx, "capture");
+  const mute = call.micCtx.createGain();
+  mute.gain.value = 0;
+  source.connect(call.capture).connect(mute).connect(call.micCtx.destination);
+  call.capture.port.onmessage = (event) => {
+    level($("micLevel"), event.data.rms);
+    if (call.ready && call.ws && call.ws.readyState === WebSocket.OPEN) call.ws.send(event.data.pcm);
+  };
+  call.player = new AudioWorkletNode(call.playerCtx, "player", { outputChannelCount: [1] });
+  call.player.connect(call.playerCtx.destination);
+  call.player.port.onmessage = (event) => {
+    const msg = event.data;
+    if (msg.type !== "played") return;
+    if (!msg.playing) level($("agentLevel"), 0);
+    if (call.ws && call.ws.readyState === WebSocket.OPEN) {
+      call.ws.send(JSON.stringify({ type: "played", ms: msg.samples / 24 }));
+    }
+  };
+}
+
+function playAgent(buffer) {
+  const pcm = new Int16Array(buffer);
+  const samples = new Float32Array(pcm.length);
+  let sum = 0;
+  for (let i = 0; i < pcm.length; i++) {
+    samples[i] = pcm[i] / 32768;
+    sum += samples[i] * samples[i];
+  }
+  level($("agentLevel"), Math.sqrt(sum / Math.max(1, pcm.length)));
+  call.player.port.postMessage({ type: "push", samples }, [samples.buffer]);
+}
+
+function stopWaiting(reply) {
+  if (!reply.timer) return;
+  clearInterval(reply.timer);
+  reply.timer = null;
+  reply.waiting.remove();
+}
+
+function onEvent(ev) {
+  switch (ev.type) {
+    case "ready":
+      call.ready = true;
+      setState("listening");
+      logLine("call started");
+      break;
+    case "tick":
+      break;
+    case "turn":
+      logLine(`${ev.event}${ev.how ? ` (${ev.how})` : ""}${ev.trigger ? ` (${ev.trigger})` : ""} @ ${ev.end_ms} ms`);
+      if (ev.event === "turn_start") {
+        youTurn = addTurn("you", "You");
+        youTurn.querySelector(".body").textContent = "speaking…";
+        setState("you are speaking");
+      } else if (ev.event === "turn_end") {
+        setState("agent is thinking");
+      }
+      break;
+    case "reply_start": {
+      if (youTurn) youTurn.querySelector(".body").textContent = `${ev.caller_audio_s} s of audio sent to the Thinker`;
+      youTurn = null;
+      const el = addTurn("agent", `Agent · reply ${ev.reply}`);
+      const waiting = document.createElement("div");
+      waiting.className = "metrics";
+      el.append(waiting);
+      const t0 = performance.now();
+      const tick = () => { waiting.textContent = `waiting for the Thinker… ${Math.round((performance.now() - t0) / 1000)} s`; };
+      tick();
+      replies.set(ev.reply, { el, segments: [], waiting, timer: setInterval(tick, 1000) });
+      break;
+    }
+    case "segment": {
+      const reply = replies.get(ev.reply);
+      if (!reply) break;
+      stopWaiting(reply);
+      const span = document.createElement("span");
+      span.className = "seg";
+      span.innerHTML = `<span class="emo"></span><span class="text"></span>`;
+      span.querySelector(".emo").textContent = ev.emotion;
+      span.querySelector(".text").textContent = ev.text;
+      reply.el.querySelector(".body").append(span);
+      reply.segments.push(span);
+      setState("agent is speaking");
+      $("transcript").scrollTop = $("transcript").scrollHeight;
+      break;
+    }
+    case "flush":
+      if (call.player) call.player.port.postMessage({ type: "flush" });
+      level($("agentLevel"), 0);
+      break;
+    case "barge_in": {
+      logLine("barge-in: agent stopped");
+      const reply = replies.get(ev.reply);
+      if (reply) {
+        const note = document.createElement("div");
+        note.className = "metrics";
+        note.textContent = `interrupted — the caller heard: ${ev.heard || "(nothing)"}`;
+        reply.el.append(note);
+      }
+      break;
+    }
+    case "metrics": {
+      const reply = replies.get(ev.reply);
+      if (!reply) break;
+      stopWaiting(reply);
+      const parts = [];
+      if (ev.first_text_ms !== undefined) parts.push(`first text ${ev.first_text_ms} ms`);
+      if (ev.first_audio_ms !== undefined) parts.push(`first audio ${ev.first_audio_ms} ms`);
+      parts.push(`done ${ev.total_ms} ms`, `agent audio ${ev.agent_audio_s} s`);
+      if (ev.usage) parts.push(`tokens ${ev.usage.prompt_tokens}+${ev.usage.completion_tokens}`);
+      const line = document.createElement("div");
+      line.className = "metrics";
+      line.textContent = `after turn end: ${parts.join(" · ")}`;
+      reply.el.append(line);
+      setState("listening");
+      break;
+    }
+    case "error": {
+      logLine(`error (${ev.where}): ${ev.message}`, "error");
+      const el = addTurn("agent", "Error");
+      el.querySelector(".body").textContent = ev.message;
+      el.querySelector(".body").className = "body error";
+      break;
+    }
+    default:
+      logLine(JSON.stringify(ev));
+  }
+}
+
+async function connect() {
+  $("connect").disabled = true;
+  try {
+    const config = await loadConfig();
+    if (config.fake) for (const name of ["atd", "thinker", "tts"]) service(name, "ok", "fake");
+    else wake(); // runs in the background; the call does not wait for it
+    await startAudio();
+    setState("connecting");
+    const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
+    ws.binaryType = "arraybuffer";
+    call.ws = ws;
+    ws.onmessage = (event) => {
+      if (event.data instanceof ArrayBuffer) playAgent(event.data);
+      else onEvent(JSON.parse(event.data));
+    };
+    ws.onclose = () => { logLine("call ended"); hangup(); };
+    ws.onerror = () => logLine("WebSocket error", "error");
+    $("hangup").disabled = false;
+  } catch (err) {
+    logLine(`cannot start: ${err.message}`, "error");
+    await hangup();
+  }
+}
+
+async function hangup() {
+  call.ready = false;
+  if (call.ws) { const ws = call.ws; call.ws = null; ws.onclose = null; ws.close(); }
+  if (call.stream) call.stream.getTracks().forEach((t) => t.stop());
+  for (const ctx of [call.micCtx, call.playerCtx]) if (ctx) await ctx.close().catch(() => {});
+  Object.assign(call, { micCtx: null, playerCtx: null, stream: null, capture: null, player: null });
+  level($("micLevel"), 0);
+  level($("agentLevel"), 0);
+  setState("idle");
+  $("connect").disabled = false;
+  $("hangup").disabled = true;
+}
+
+$("connect").onclick = connect;
+$("hangup").onclick = hangup;
+loadConfig().catch(() => {});

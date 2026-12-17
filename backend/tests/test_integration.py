@@ -1,0 +1,170 @@
+"""End-to-end tests of the backend against the local fakes (no Modal): browser WebSocket <-> server <-> fakes."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import io
+import json
+import wave
+
+import aiohttp
+import numpy as np
+from aiohttp import web
+
+from backend.config import Settings
+from backend.fakes import FakeState, start_fakes
+from backend.server import make_app
+
+FRAME = 320  # 20 ms at 16 kHz
+RNG = np.random.default_rng(0)
+
+
+def speech(seconds: float) -> bytes:
+    return (RNG.normal(0, 0.25, int(16000 * seconds)).clip(-1, 1) * 32767).astype("<i2").tobytes()
+
+
+def silence(seconds: float) -> bytes:
+    return b"\x00\x00" * int(16000 * seconds)
+
+
+def wav_seconds(b64: str) -> float:
+    with wave.open(io.BytesIO(base64.b64decode(b64))) as w:
+        return w.getnframes() / w.getframerate()
+
+
+class Browser:
+    """A scripted browser: sends caller audio, collects agent audio and events, reports playback."""
+
+    def __init__(self, ws: aiohttp.ClientWebSocketResponse) -> None:
+        self.ws = ws
+        self.events: list[dict] = []
+        self.audio = bytearray()
+        self.played_ms = 0.0
+        self.autoplay = True  # report everything received as played at once
+        self.reader = asyncio.create_task(self._read())
+
+    async def _read(self) -> None:
+        async for message in self.ws:
+            if message.type == aiohttp.WSMsgType.BINARY:
+                self.audio += message.data
+                if self.autoplay:
+                    await self.play(len(message.data) / 2 / 24)
+            elif message.type == aiohttp.WSMsgType.TEXT:
+                self.events.append(json.loads(message.data))
+
+    async def play(self, ms: float) -> None:
+        self.played_ms += ms
+        await self.ws.send_str(json.dumps({"type": "played", "ms": self.played_ms}))
+
+    async def say(self, pcm: bytes) -> None:
+        for i in range(0, len(pcm), 2 * FRAME):
+            await self.ws.send_bytes(pcm[i : i + 2 * FRAME])
+        await asyncio.sleep(0.05)
+
+    def of(self, kind: str, **match) -> list[dict]:
+        return [e for e in self.events if e.get("type") == kind and all(e.get(k) == v for k, v in match.items())]
+
+    async def wait_for(self, kind: str, timeout: float = 10.0, **match) -> dict:
+        async def poll() -> dict:
+            while not self.of(kind, **match):
+                await asyncio.sleep(0.01)
+            return self.of(kind, **match)[0]
+
+        return await asyncio.wait_for(poll(), timeout)
+
+
+async def call(scenario, tmp_path, state: FakeState | None = None) -> FakeState:
+    state = state or FakeState()
+    runners, urls = await start_fakes(state, ports=(0, 0, 0))
+    settings = Settings()
+    settings.atd_url, settings.thinker_url, settings.tts_url = urls["atd"], urls["thinker"], urls["tts"]
+    runner = web.AppRunner(make_app(settings, fake=True, runs=tmp_path))
+    await runner.setup()
+    site = web.TCPSite(runner, "127.0.0.1", 0)
+    await site.start()
+    port = site._server.sockets[0].getsockname()[1]
+    try:
+        async with aiohttp.ClientSession() as http:
+            async with http.ws_connect(f"http://127.0.0.1:{port}/ws") as ws:
+                browser = Browser(ws)
+                await browser.wait_for("ready")
+                await scenario(browser)
+                await ws.close()
+                browser.reader.cancel()
+    finally:
+        await runner.cleanup()
+        for r in runners:
+            await r.cleanup()
+    return state
+
+
+def test_one_turn(tmp_path):
+    async def scenario(b: Browser) -> None:
+        await b.say(silence(0.64) + speech(1.28) + silence(1.0))
+        await b.wait_for("turn", event="turn_end")
+        metrics = await b.wait_for("metrics", reply=1)
+        assert metrics["first_audio_ms"] >= metrics["first_segment_ms"] >= metrics["first_text_ms"] >= 0
+        segments = b.of("segment", reply=1)
+        assert [s["emotion"] for s in segments] == ["happy", "neutral"]
+        assert segments[0]["text"] == "Hi there, it's great to hear from you!"
+        assert len(b.audio) > 0 and len(b.audio) % 2 == 0
+        assert not b.of("error")
+
+    state = asyncio.run(call(scenario, tmp_path))
+    (request,) = state.thinker_requests
+    assert set(request) == {"model", "messages", "stream", "max_tokens", "temperature"}
+    roles = [m["role"] for m in request["messages"]]
+    assert roles == ["system", "user"]
+    seconds = wav_seconds(request["messages"][1]["content"][0]["input_audio"]["data"])
+    assert 1.2 <= seconds <= 2.4  # the turn plus its lead, not the silence before it
+    assert [r["instructions"] is None for r in state.tts_requests] == [False, True]  # happy, neutral
+    assert all(r["voice"] == "Ryan" and r["max_new_tokens"] > 0 for r in state.tts_requests)
+    assert True in state.playing_messages and state.playing_messages[-1] is False
+
+
+def test_history_goes_to_the_next_turn(tmp_path):
+    async def scenario(b: Browser) -> None:
+        await b.say(silence(0.64) + speech(1.0) + silence(1.0))
+        await b.wait_for("metrics", reply=1)
+        await b.say(speech(1.0) + silence(1.0))
+        await b.wait_for("metrics", reply=2)
+        assert [s["emotion"] for s in b.of("segment", reply=2)][:2] == ["empathetic", "calm"]
+
+    state = asyncio.run(call(scenario, tmp_path))
+    second = state.thinker_requests[1]["messages"]
+    assert [m["role"] for m in second] == ["system", "user", "assistant", "user"]
+    assert second[2]["content"] == "[happy] Hi there, it's great to hear from you! [neutral] What can I do for you today?"
+
+
+def test_barge_in_keeps_only_what_was_heard(tmp_path):
+    async def scenario(b: Browser) -> None:
+        b.autoplay = False  # the agent's audio stays queued: it is still audible
+        await b.say(silence(0.64) + speech(1.0) + silence(1.0))
+        await b.wait_for("segment", reply=1, index=1)  # the second sentence has started
+        await b.play(1200)  # the caller heard 1.2 s of the agent
+        await b.say(speech(1.0))
+        barge = await b.wait_for("barge_in")
+        assert b.of("flush")
+        assert barge["heard"].startswith("[happy] Hi there")
+        assert barge["heard"].endswith("...")
+        b.autoplay = True
+        await b.say(silence(1.0))
+        await b.wait_for("metrics", reply=2)
+
+    state = asyncio.run(call(scenario, tmp_path))
+    second = state.thinker_requests[1]["messages"]
+    assert [m["role"] for m in second] == ["system", "user", "assistant", "user"]
+    heard = second[2]["content"]
+    assert heard.startswith("[happy] Hi there") and heard.endswith("...")
+    assert "What can I do" not in heard
+
+
+def test_reply_error_is_reported(tmp_path):
+    async def scenario(b: Browser) -> None:
+        await b.say(silence(0.64) + speech(1.0) + silence(1.0))
+        error = await b.wait_for("error", where="reply")
+        assert "Thinker" in error["message"] and "context budget" in error["message"]
+        await b.wait_for("metrics", reply=1)  # the reply is closed, the call goes on
+
+    asyncio.run(call(scenario, tmp_path, FakeState(thinker_error="prompt exceeds the Fish Thinker context budget")))

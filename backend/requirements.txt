@@ -1,0 +1,4 @@
+aiohttp>=3.10
+numpy>=2.0
+soxr>=0.5
+pytest>=8.0

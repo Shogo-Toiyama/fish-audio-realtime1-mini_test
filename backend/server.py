@@ -1,0 +1,179 @@
+"""Local web server: serves the frontend and runs one voice-agent Session per browser WebSocket.
+
+    python -m backend.server            # real services on Modal (billed while they run)
+    python -m backend.server --fake     # local fakes of ATD / Thinker / TTS, no Modal at all
+
+WebSocket ``/ws`` protocol
+  browser -> server  binary: caller audio, 16 kHz mono PCM16 (any frame size, in order)
+                     text:   {"type": "played", "ms": <agent audio played in total, ms>}
+  server -> browser  binary: agent audio, 24 kHz mono PCM16, to be queued for playback
+                     text:   {"type": "flush"} (stop playback now) and events: tick, turn, reply_start,
+                             segment, barge_in, metrics, error, ready
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import logging
+import time
+from pathlib import Path
+
+import aiohttp
+from aiohttp import WSMsgType, web
+
+from .clients import SERVICE_HEALTH, wake_one, wake_up
+from .config import Settings
+from .session import Session
+
+log = logging.getLogger("backend.server")
+FRONTEND = Path(__file__).resolve().parent.parent / "frontend"
+
+
+class WebSocketOutput:
+    """Session output over the browser WebSocket; also writes every event to a JSONL log."""
+
+    def __init__(self, ws: web.WebSocketResponse, log_path: Path | None) -> None:
+        self.ws = ws
+        self.started = time.monotonic()
+        self.log_file = log_path.open("a") if log_path else None
+
+    async def audio(self, pcm: bytes) -> None:
+        if not self.ws.closed:
+            await self.ws.send_bytes(pcm)
+
+    async def flush(self) -> None:
+        await self.event({"type": "flush"})
+
+    async def event(self, event: dict) -> None:
+        event = {"t": round(time.monotonic() - self.started, 3), **event}
+        if self.log_file and event.get("type") != "tick":
+            self.log_file.write(json.dumps(event) + "\n")
+            self.log_file.flush()
+        if not self.ws.closed:
+            await self.ws.send_str(json.dumps(event))
+
+    def close(self) -> None:
+        if self.log_file:
+            self.log_file.close()
+
+
+async def index(_request: web.Request) -> web.FileResponse:
+    return web.FileResponse(FRONTEND / "index.html")
+
+
+async def config(request: web.Request) -> web.Response:
+    settings: Settings = request.app["settings"]
+    return web.json_response({"fake": request.app["fake"], "voice": settings.tts_voice,
+                              "language": settings.tts_language})
+
+
+async def wake(request: web.Request) -> web.Response:
+    """Ping one service (/api/wake/{name}) or all of them (/api/wake) so cold containers start now.
+
+    On Modal this starts billing."""
+    name = request.match_info.get("name")
+    try:
+        if name:
+            if name not in SERVICE_HEALTH:
+                return web.json_response({"ok": False, "error": f"unknown service {name}"}, status=404)
+            seconds = {name: await wake_one(request.app["http"], request.app["settings"], name)}
+        else:
+            seconds = await wake_up(request.app["http"], request.app["settings"])
+        return web.json_response({"ok": True, "seconds": {k: round(v, 1) for k, v in seconds.items()}})
+    except Exception as exc:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": str(exc) or type(exc).__name__}, status=502)
+
+
+async def websocket(request: web.Request) -> web.WebSocketResponse:
+    ws = web.WebSocketResponse(heartbeat=20, max_msg_size=1 << 22)
+    await ws.prepare(request)
+    runs: Path = request.app["runs"]
+    runs.mkdir(parents=True, exist_ok=True)
+    output = WebSocketOutput(ws, runs / f"session-{time.strftime('%Y%m%d-%H%M%S')}.jsonl")
+    session = Session(request.app["settings"], request.app["http"], output)
+    try:
+        await session.start()
+    except Exception as exc:  # noqa: BLE001
+        await output.event({"type": "error", "where": "atd", "message": f"cannot open turn detection: {exc}"})
+        await ws.close()
+        output.close()
+        return ws
+    await output.event({"type": "ready"})
+    try:
+        async for message in ws:
+            if message.type == WSMsgType.BINARY:
+                await session.push_audio(message.data)
+            elif message.type == WSMsgType.TEXT:
+                data = json.loads(message.data)
+                if data.get("type") == "played":
+                    await session.played(float(data.get("ms", 0)))
+            elif message.type == WSMsgType.ERROR:
+                break
+    finally:
+        await session.close()
+        output.close()
+    return ws
+
+
+def make_app(settings: Settings, fake: bool = False, runs: Path | None = None) -> web.Application:
+    app = web.Application()
+    app["settings"], app["fake"] = settings, fake
+    app["runs"] = runs or Path(__file__).resolve().parent / "runs"
+
+    async def http_session(app: web.Application):
+        app["http"] = aiohttp.ClientSession()
+        yield
+        await app["http"].close()
+
+    app.cleanup_ctx.append(http_session)
+    app.add_routes([
+        web.get("/", index),
+        web.get("/api/config", config),
+        web.post("/api/wake", wake),
+        web.post("/api/wake/{name}", wake),
+        web.get("/ws", websocket),
+        web.static("/static", FRONTEND),
+    ])
+    return app
+
+
+async def _main(host: str, port: int, fake: bool) -> None:
+    settings = Settings()
+    runners = []
+    if fake:
+        from .fakes import FakeState, start_fakes
+
+        runners, urls = await start_fakes(FakeState(speech_threshold=0.03), ports=(0, 0, 0))
+        settings.atd_url, settings.thinker_url, settings.tts_url = urls["atd"], urls["thinker"], urls["tts"]
+        print("using local fakes:", urls)
+    else:
+        print("using Modal services:", settings.thinker_url, settings.tts_url, settings.atd_url)
+    runner = web.AppRunner(make_app(settings, fake))
+    await runner.setup()
+    await web.TCPSite(runner, host, port).start()
+    print(f"open http://{host}:{port}/")
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await runner.cleanup()
+        for r in runners:
+            await r.cleanup()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Local voice-agent backend")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--fake", action="store_true", help="use local fakes instead of the Modal services")
+    args = parser.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    try:
+        asyncio.run(_main(args.host, args.port, args.fake))
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

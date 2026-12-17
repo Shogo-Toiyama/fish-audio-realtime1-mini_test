@@ -18,7 +18,33 @@ An interactive voice AI prototype built on **Fish Audio Realtime1-Mini** and **Q
 
 ## Running the Prototype
 
-> **TBD**: Instructions for starting the local backend and frontend UI will be added once the test app is ready.
+The backend serves the web UI and WebSocket locally. In normal mode, it connects to the three models on Modal (`modal/modal_app.py`).
+
+From the repository root, create the Python 3.11 environment and install the backend dependencies once.
+
+```bash
+python3.11 -m venv .venv-backend
+source .venv-backend/bin/activate
+python -m pip install -r backend/requirements.txt
+```
+
+In each new terminal, activate the environment and start the backend.
+
+```bash
+source .venv-backend/bin/activate
+python -m backend.server
+```
+
+To try the UI locally without calling Modal, run `python -m backend.server --fake` in the activated environment. This mode uses tones for speech and loudness for turn detection. The real models on Modal incur charges while their containers run and stop about five minutes after the last use.
+
+Open http://127.0.0.1:8080/ in **Chrome**, press **Start call** and allow the microphone. Use headphones.
+
+- Voice: Qwen3-TTS speaker `Ryan`, English. The Thinker starts every sentence with an emotion tag
+  (`[happy]`, `[sad]`, `[empathetic]`, …) chosen from how the caller sounds; each tag becomes the TTS style instruction.
+- Every call is logged to `backend/runs/session-*.jsonl` (turn events, segments, latency per reply).
+- Settings can be overridden with environment variables (`backend/config.py`): `THINKER_URL`, `TTS_URL`, `ATD_URL`,
+  `TTS_VOICE`, `TTS_LANGUAGE`, `THINKER_MAX_TOKENS`, `THINKER_TEMPERATURE`, `MAX_HISTORY_TURNS`, `MAX_HISTORY_AUDIO_S`.
+- Run `python -m pytest` in the activated environment to test with local fakes.
 
 ## Evaluation Focus
 

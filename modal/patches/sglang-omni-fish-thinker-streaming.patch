@@ -1,0 +1,203 @@
+diff --git a/sglang_omni/models/fish_realtime/engine.py b/sglang_omni/models/fish_realtime/engine.py
+index 8a59088..8bbf1f0 100644
+--- a/sglang_omni/models/fish_realtime/engine.py
++++ b/sglang_omni/models/fish_realtime/engine.py
+@@ -13,6 +13,7 @@ from sglang.srt.managers.embed_types import PositionalEmbeds
+ from sglang.srt.managers.io_struct import GenerateReqInput
+ 
+ from sglang_omni.models.fish_realtime.frontend import Completion, FishFrontend
++from sglang_omni.models.fish_realtime.speech_stream import SpeakableTextStream
+ from sglang_omni.models.fish_realtime.srt_backbone import (
+     ACTIVATION_ENV,
+     register_backbone,
+@@ -24,6 +25,7 @@ from sglang_omni.scheduling.native_chat_scheduler import (
+     native_chat_server_kwargs,
+     set_sampling_fields,
+ )
++from sglang_omni.scheduling.message import OutgoingMessage
+ from sglang_omni.scheduling.threaded_simple_scheduler import ThreadedSimpleScheduler
+ from sglang_omni.utils.checkpoint import resolve_checkpoint
+ from sglang_omni.utils.device import resolve_concrete_device
+@@ -93,6 +95,9 @@ class FishThinkerScheduler(ThreadedSimpleScheduler[StagePayload, StagePayload]):
+         self, payload: StagePayload, cancel: threading.Event
+     ) -> GenerateReqInput:
+         params = set_sampling_fields(payload.request.params)
++        # A streamed request sends its speakable text as it is decoded (see complete()).
++        stream = bool(params.pop("stream", False))
++        params.pop("stream_options", None)
+         if "max_new_tokens" in params:
+             params["max_tokens"] = params.pop("max_new_tokens")
+         else:
+@@ -133,7 +138,7 @@ class FishThinkerScheduler(ThreadedSimpleScheduler[StagePayload, StagePayload]):
+                 "stop_token_ids": [self.frontend.eos_token_id],
+                 "skip_special_tokens": False,
+             },
+-            stream=False,
++            stream=stream,
+         )
+ 
+     async def complete(self, payload: StagePayload) -> StagePayload:
+@@ -147,15 +152,48 @@ class FishThinkerScheduler(ThreadedSimpleScheduler[StagePayload, StagePayload]):
+         finally:
+             cancel.set()
+         tokenizer_manager = self.engine.tokenizer_manager
++        speech_stream = (
++            SpeakableTextStream(UNSPEAKABLE_MARKERS, self.frontend.enable_thinking)
++            if generate_input.stream
++            else None
++        )
++        if speech_stream is not None and getattr(
++            tokenizer_manager, "incremental_streaming_output", False
++        ):
++            raise RuntimeError(
++                "Fish Thinker streaming expects cumulative output_ids; "
++                "disable incremental_streaming_output"
++            )
++        else:
++            pass
++        output = None
+         try:
+             async with aclosing(
+                 tokenizer_manager.generate_request(generate_input, None)
+             ) as outputs:
+-                output = await anext(outputs)
++                if speech_stream is None:
++                    output = await anext(outputs)
++                else:
++                    async for output in outputs:
++                        self.send_speech(
++                            payload.request_id,
++                            speech_stream.push(self.decode_reply(output["output_ids"])),
++                        )
+         except BaseException:
+             # note (wenyao): a cancelled or failed request must not keep running in native SGLang.
+             tokenizer_manager.abort_request(payload.request_id)
+             raise
++        if output is None:
++            raise RuntimeError("Fish generation produced no output")
++        else:
++            pass
++        if speech_stream is not None:
++            self.send_speech(
++                payload.request_id,
++                speech_stream.push(self.decode_reply(output["output_ids"]), final=True),
++            )
++        else:
++            pass
+         generation = output["meta_info"]
+         finish_reason = generation["finish_reason"]["type"]
+         if finish_reason not in ("length", "stop"):
+@@ -177,12 +215,15 @@ class FishThinkerScheduler(ThreadedSimpleScheduler[StagePayload, StagePayload]):
+             if self.frontend.enable_thinking
+             else generated
+         )
++        if speech_stream is not None:
++            # The client sends only what this text adds to the streamed deltas.
++            final_text = speech_stream.sent
++        elif any(marker in speech.lower() for marker in UNSPEAKABLE_MARKERS):
++            final_text = ""
++        else:
++            final_text = speech.strip()
+         payload.data = {
+-            "text": (
+-                ""
+-                if any(marker in speech.lower() for marker in UNSPEAKABLE_MARKERS)
+-                else speech.strip()
+-            ),
++            "text": final_text,
+             "modality": "text",
+             "finish_reason": finish_reason,
+             "usage": {
+@@ -193,6 +234,28 @@ class FishThinkerScheduler(ThreadedSimpleScheduler[StagePayload, StagePayload]):
+         }
+         return payload
+ 
++    def decode_reply(self, output_token_ids: list[int]) -> str:
++        """Decode the cumulative reply so far, without its end-of-sequence token."""
++        token_ids = list(output_token_ids)
++        if token_ids and token_ids[-1] == self.frontend.eos_token_id:
++            token_ids = token_ids[:-1]
++        else:
++            pass
++        return self.frontend.tokenizer.decode(token_ids, skip_special_tokens=False)
++
++    def send_speech(self, request_id: str, delta: str) -> None:
++        """Queue a speakable text delta as a stream chunk for the Coordinator."""
++        if delta:
++            self.outbox.put(
++                OutgoingMessage(
++                    request_id=request_id,
++                    type="stream",
++                    data={"text": delta, "modality": "text"},
++                )
++            )
++        else:
++            pass
++
+     async def cancel_engine_tasks(self) -> None:
+         self.engine.tokenizer_manager.abort_request(abort_all=True)
+         tasks = [
+diff --git a/sglang_omni/models/fish_realtime/speech_stream.py b/sglang_omni/models/fish_realtime/speech_stream.py
+new file mode 100644
+index 0000000..c01ce5a
+--- /dev/null
++++ b/sglang_omni/models/fish_realtime/speech_stream.py
+@@ -0,0 +1,58 @@
++# SPDX-License-Identifier: Apache-2.0
++"""Speakable text deltas for a streamed Fish Thinker reply (pure Python, no SGLang)."""
++
++from collections.abc import Iterable
++
++
++class SpeakableTextStream:
++    """Turn the cumulative decoded reply into deltas that are safe to speak.
++
++    Mirrors the non-streamed reply of the Fish Thinker stage: with thinking enabled only
++    the text after </think> counts, surrounding whitespace is dropped, and an unspeakable
++    marker suppresses speech. A non-streamed reply that contains a marker is dropped whole;
++    text that was already sent cannot be taken back, so a stream stops at the first marker
++    instead. A '<' that may still grow into a marker, trailing whitespace and an unfinished
++    UTF-8 sequence are held back until later tokens decide them.
++    """
++
++    def __init__(self, markers: Iterable[str], enable_thinking: bool) -> None:
++        self.markers = tuple(marker.lower() for marker in markers)
++        self.longest_marker = max((len(marker) for marker in self.markers), default=0)
++        self.enable_thinking = enable_thinking
++        self.sent = ""
++        self.blocked = False
++
++    def push(self, decoded: str, final: bool = False) -> str:
++        """Take the whole reply decoded so far; return the new text that may be spoken now."""
++        if self.blocked:
++            return ""
++        if not final:
++            # An unfinished multi-byte character decodes to U+FFFD until its last byte arrives.
++            decoded = decoded.rstrip("�")
++        if self.enable_thinking:
++            _, closed, decoded = decoded.partition("</think>")
++            if not closed:
++                return ""
++        text = decoded.lstrip()
++        lower = text.lower()
++        hits = [index for marker in self.markers if (index := lower.find(marker)) != -1]
++        if hits:
++            cut = min(hits)
++            self.blocked = True
++        else:
++            cut = len(text)
++            if not final:
++                # Hold back from the earliest '<' whose rest could still become a marker.
++                for start in range(max(0, len(text) - self.longest_marker), len(text)):
++                    if text[start] == "<" and any(
++                        marker.startswith(lower[start:]) for marker in self.markers
++                    ):
++                        cut = start
++                        break
++        speakable = text[:cut].rstrip()
++        if not speakable.startswith(self.sent):
++            # Decoding a longer prefix changed earlier text; wait until it settles again.
++            return ""
++        delta = speakable[len(self.sent) :]
++        self.sent = speakable
++        return delta
