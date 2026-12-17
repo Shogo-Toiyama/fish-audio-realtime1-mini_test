@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import time
 from collections.abc import Awaitable, Callable
@@ -26,7 +27,7 @@ import aiohttp
 from .audio import AGENT_RATE, CALLER_RATE, CallerAudio, wav_base64
 from .clients import Speech, Thinker, TurnDetector
 from .config import Settings
-from .speech import TAG_LIST, Segment, SegmentBuilder
+from .speech import DEFAULT_EMOTION, EMOTIONS, TAG_LIST, LiveText, Segment, SegmentBuilder
 
 log = logging.getLogger("backend.session")
 
@@ -36,7 +37,6 @@ Listen to how the caller sounds (tone, energy, hesitation), not only to what the
 Start EVERY sentence with exactly one emotion tag in square brackets, chosen from: {TAG_LIST}.
 Example: [empathetic] Oh no, I'm sorry to hear that. [calm] Let's figure it out together.
 Never write anything else in square brackets, and never use emojis, lists or markdown: everything you write is spoken aloud."""
-
 
 class Output(Protocol):
     async def audio(self, pcm: bytes) -> None:
@@ -216,19 +216,98 @@ class Session:
         if name not in reply.metrics:
             reply.metrics[name] = round(1000 * (time.monotonic() - reply.turn_end_wall))
 
+    async def _live_reply(self, reply, deltas, ws):
+        cleaner = LiveText()
+        display = SegmentBuilder()
+        body = []
+        configured = False
+        start_ms = self.sent_ms
+
+        async def forward(delta, final=False):
+            nonlocal configured
+            text = cleaner.feed(delta, final)
+            if text and (configured or text.strip()):
+                if not configured:
+                    await ws.send_json({"voice": self.settings.tts_voice, "language": self.settings.tts_language,
+                                        "instructions": EMOTIONS.get(cleaner.emotion),
+                                        "chunk_size": self.settings.tts_chunk_size})
+                    configured = True
+                await ws.send_json({"type": "text", "text": text})
+                body.append(text)
+            segments = display.feed(delta)
+            if final:
+                segments.extend(display.finish())
+            for segment in segments:
+                self._mark(reply, "first_segment_ms")
+                await self.output.event({"type": "segment", "reply": reply.number, "index": segment.index,
+                                         "emotion": segment.emotion, "text": segment.text})
+
+        async def send():
+            async for delta in deltas:
+                await forward(delta)
+            await forward("", True)
+            if not configured:
+                await ws.send_json({"voice": self.settings.tts_voice, "language": self.settings.tts_language})
+            await ws.send_json({"type": "end"})
+            reply.metrics["finish_reason"] = self.thinker.finish_reason
+            if self.thinker.usage:
+                reply.metrics["usage"] = self.thinker.usage
+
+        async def receive():
+            while True:
+                msg = await ws.receive(timeout=120)
+                if msg.type == aiohttp.WSMsgType.BINARY:
+                    self._mark(reply, "first_audio_ms")
+                    await self.output.audio(msg.data)
+                    self.sent_ms += len(msg.data) * 500 / AGENT_RATE
+                    await self._update_playing()
+                elif msg.type == aiohttp.WSMsgType.TEXT:
+                    event = json.loads(msg.data)
+                    if event.get("type") == "done":
+                        return
+                    raise RuntimeError(event.get("message", "Unexpected TTS response"))
+                else:
+                    raise RuntimeError("Live TTS disconnected before completion")
+
+        reply.metrics["tts_mode"] = "live"
+        try:
+            async with asyncio.TaskGroup() as group:
+                group.create_task(send())
+                group.create_task(receive())
+        finally:
+            reply.metrics["agent_audio_s"] = round((self.sent_ms - start_ms) / 1000, 2)
+        if body and self.sent_ms > start_ms:
+            segment = Segment(0, cleaner.emotion or DEFAULT_EMOTION, "".join(body).strip())
+            reply.spoken.append(Spoken(segment, start_ms, self.sent_ms))
+            reply.turn.assistant = segment.history_text()
+
     async def _run_reply(self, reply: Reply, messages: list[dict]) -> None:
         await self.output.event({"type": "reply_start", "reply": reply.number,
                                  "caller_audio_s": reply.metrics["caller_audio_s"]})
         segments: asyncio.Queue[Segment | None] = asyncio.Queue()
 
+        text_queue = asyncio.Queue(maxsize=128)
+        text_ready = asyncio.Event()
+
+        async def produce():
+            async with aclosing(self.thinker.stream(messages)) as stream:
+                async for delta in stream:
+                    self._mark(reply, "first_text_ms")
+                    await text_queue.put(delta)
+                    text_ready.set()
+            await text_queue.put(None)
+            text_ready.set()
+
+        async def text_deltas():
+            while (delta := await text_queue.get()) is not None:
+                yield delta
+
         async def think() -> None:
             builder = SegmentBuilder()
             try:
-                async with aclosing(self.thinker.stream(messages)) as deltas:
-                    async for delta in deltas:
-                        self._mark(reply, "first_text_ms")
-                        for segment in builder.feed(delta):
-                            segments.put_nowait(segment)
+                async for delta in text_deltas():
+                    for segment in builder.feed(delta):
+                        segments.put_nowait(segment)
                 for segment in builder.finish():
                     segments.put_nowait(segment)
                 reply.metrics["finish_reason"] = self.thinker.finish_reason
@@ -250,25 +329,45 @@ class Session:
                     self.sent_ms += 1000 * len(pcm) / 2 / AGENT_RATE
                     await self._update_playing()
                 spoken.end_ms = self.sent_ms
-                reply.turn.assistant = " ".join(s.segment.tagged for s in reply.spoken)
+                reply.turn.assistant = " ".join(s.segment.history_text() for s in reply.spoken)
 
-        try:
+        async def synthesize():
+            if self.settings.tts_live:
+                # A cold Thinker can take longer than the TTS configuration timeout.
+                await text_ready.wait()
+                try:
+                    ws = await self.speech.connect_live()
+                except aiohttp.WSServerHandshakeError as exc:
+                    if exc.status not in (403, 404, 405):
+                        raise
+                else:
+                    async with ws:
+                        await self._live_reply(reply, text_deltas(), ws)
+                    return
+            reply.metrics["tts_mode"] = "sentence"
             async with asyncio.TaskGroup() as group:
                 group.create_task(think())
                 group.create_task(speak())
+
+        try:
+            async with asyncio.TaskGroup() as group:
+                group.create_task(produce())
+                group.create_task(synthesize())
         except asyncio.CancelledError:
             raise
         except BaseException as exc:  # noqa: BLE001 - report every failure to the client
             errors = exc.exceptions if isinstance(exc, BaseExceptionGroup) else [exc]
+            while any(isinstance(e, BaseExceptionGroup) for e in errors):
+                errors = [item for e in errors for item in (e.exceptions if isinstance(e, BaseExceptionGroup) else (e,))]
             message = "; ".join(f"{type(e).__name__}: {e}" for e in errors)
             log.error("reply %s failed: %s", reply.number, message)
             await self.output.event({"type": "error", "where": "reply", "reply": reply.number, "message": message})
         finally:
             reply.generating = False
             reply.metrics["total_ms"] = round(1000 * (time.monotonic() - reply.turn_end_wall))
-            reply.metrics["agent_audio_s"] = round(
+            reply.metrics.setdefault("agent_audio_s", round(
                 sum((s.end_ms or self.sent_ms) - s.start_ms for s in reply.spoken) / 1000, 2
-            )
+            ))
             if self.reply is reply:
                 self.reply = None
             await self.output.event({"type": "metrics", **reply.metrics})
@@ -299,13 +398,13 @@ class Session:
         for spoken in reply.spoken:
             end = spoken.end_ms if spoken.end_ms is not None else self.sent_ms
             if end <= self.played_ms:
-                parts.append(spoken.segment.tagged)
+                parts.append(spoken.segment.history_text())
             elif spoken.start_ms < self.played_ms and end > spoken.start_ms:
                 words = spoken.segment.text.split()
                 share = (self.played_ms - spoken.start_ms) / (end - spoken.start_ms)
                 n = int(len(words) * share)
                 if n:
-                    parts.append(f"[{spoken.segment.emotion}] " + " ".join(words[:n]) + "...")
+                    parts.append(spoken.segment.history_text(" ".join(words[:n]) + "..."))
                 break
             else:
                 break

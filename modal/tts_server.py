@@ -117,7 +117,10 @@ def _wav_header(sample_rate: int, num_channels: int = 1, bits_per_sample: int = 
 def create_tts_app(model: Any, model_name: str) -> FastAPI:
     """Create a FastAPI app bound to a pre-loaded FasterQwen3TTS instance."""
     app = FastAPI(title="Qwen3-TTS (faster-qwen3-tts)")
+    from live_tts import register_live
+
     lock = asyncio.Lock()
+    register_live(app, model, lock, _float_to_pcm16_bytes)
 
     @app.get("/health")
     async def health() -> dict[str, Any]:

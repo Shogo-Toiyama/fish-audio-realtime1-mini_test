@@ -22,6 +22,7 @@ class Settings:
     thinker_max_tokens: int = int(_env("THINKER_MAX_TOKENS", "1000"))
     thinker_temperature: float = float(_env("THINKER_TEMPERATURE", "0.6"))
 
+    tts_live: bool = field(default_factory=lambda: _env("TTS_LIVE", "1") != "0")
     tts_voice: str = _env("TTS_VOICE", "Ryan")
     tts_language: str = _env("TTS_LANGUAGE", "English")
     tts_chunk_size: int = 8  # ~0.67 s of audio per streamed chunk (see docs: TTS benchmark)

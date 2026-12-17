@@ -39,8 +39,11 @@ To try the UI locally without calling Modal, run `python -m backend.server --fak
 
 Open http://127.0.0.1:8080/ in **Chrome**, press **Start call** and allow the microphone. Use headphones.
 
-- Voice: Qwen3-TTS speaker `Ryan`, English. The Thinker starts every sentence with an emotion tag
-  (`[happy]`, `[sad]`, `[empathetic]`, …) chosen from how the caller sounds; each tag becomes the TTS style instruction.
+- The real call streams Thinker text into one Qwen3-TTS WebSocket per reply. The call log records
+  `tts_mode=live` in the metrics event. Set `TTS_LIVE=0` to use sentence-based HTTP synthesis.
+  With the live English voice, synthesis starts once the first word boundary arrives.
+- Voice: Qwen3-TTS speaker `Ryan`, English. The Thinker starts each reply with one emotion tag
+  (`[neutral]`, `[happy]`, `[empathetic]`, …). The tag sets the TTS style for the whole reply.
 - Every call is logged to `backend/runs/session-*.jsonl` (turn events, segments, latency per reply).
 - Settings can be overridden with environment variables (`backend/config.py`): `THINKER_URL`, `TTS_URL`, `ATD_URL`,
   `TTS_VOICE`, `TTS_LANGUAGE`, `THINKER_MAX_TOKENS`, `THINKER_TEMPERATURE`, `MAX_HISTORY_TURNS`, `MAX_HISTORY_AUDIO_S`.

@@ -104,6 +104,14 @@ tts_image = (
     )
     .env({"HF_HUB_OFFLINE": "1", "PYTHONUNBUFFERED": "1"})
     .add_local_file(str(Path(__file__).resolve().parent / "tts_server.py"), "/opt/tts_server.py", copy=True)
+    .apt_install("patch")
+    .add_local_file(str(PATCHES_DIR / "faster-qwen3-tts-live.patch"), "/opt/live.patch", copy=True)
+    .run_commands(
+        "python -c \"import shutil, sysconfig; shutil.copytree(sysconfig.get_path('purelib') + '/faster_qwen3_tts', '/opt/trial/faster_qwen3_tts', ignore=shutil.ignore_patterns('__pycache__'))\"",
+        "patch --batch -p1 -d /opt/trial/faster_qwen3_tts -i /opt/live.patch",
+        "grep -n live_text /opt/trial/faster_qwen3_tts/model.py",
+    )
+    .add_local_file(str(Path(__file__).with_name("live_tts.py")), "/opt/live_tts.py", copy=True)
     # $0 GPU check: fails the image build if the Mimi RoPE fix does not take effect.
     .run_commands('python -c "import sys; sys.path.insert(0, \'/opt\'); import tts_server; tts_server.build_time_check()"')
 )
@@ -322,6 +330,7 @@ class TTSServer:
             sys.path.insert(0, "/opt")
         from tts_server import apply_rope_theta_fallback
 
+        sys.path.insert(0, "/opt/trial")
         from faster_qwen3_tts import FasterQwen3TTS
 
         apply_rope_theta_fallback()

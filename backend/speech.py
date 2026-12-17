@@ -1,8 +1,7 @@
 """From the Thinker's streamed text to speakable segments: emotion tags and sentence boundaries.
 
-The Thinker is asked to start every sentence with a tag such as ``[happy]``. A segment is one
-sentence (or a long sentence's piece) with the emotion that was in force when it was written;
-the emotion becomes the TTS ``instructions`` for that segment.
+The Thinker is asked to start the reply with a tag such as ``[happy]``. The reply streams
+one sentence or clause at a time, using the same TTS style for every segment.
 """
 
 from __future__ import annotations
@@ -12,12 +11,12 @@ from dataclasses import dataclass
 
 EMOTIONS: dict[str, str | None] = {
     "neutral": None,
-    "happy": "Speak in a cheerful, warm and upbeat tone.",
-    "excited": "Speak in an excited, energetic and enthusiastic tone.",
-    "sad": "Speak slowly in a sad, subdued voice.",
-    "empathetic": "Speak in a soft, caring and empathetic tone.",
-    "calm": "Speak in a calm, gentle and reassuring voice.",
-    "surprised": "Speak in a surprised, astonished tone.",
+    "happy": "Speak with a little warmth and brightness at a natural conversational pace.",
+    "excited": "Sound a little excited while keeping a natural conversational pace.",
+    "sad": "Sound gently sad at a natural conversational pace.",
+    "empathetic": "Speak in a warm, empathetic voice at a natural conversational pace.",
+    "calm": "Speak in a calm, warm and steady conversational voice at your usual pace and pitch.",
+    "surprised": "Sound a little surprised in a natural conversational voice.",
     "serious": "Speak in a serious, focused and steady tone.",
     "whisper": "Whisper softly, as if telling a secret.",
 }
@@ -42,17 +41,17 @@ class Segment:
     def instructions(self) -> str | None:
         return EMOTIONS.get(self.emotion)
 
-    @property
-    def tagged(self) -> str:
-        """The segment as the Thinker wrote it, for the conversation history."""
-        return f"[{self.emotion}] {self.text}"
+    def history_text(self, text: str | None = None) -> str:
+        """Serialize this segment with the reply's tag on its first segment."""
+        prefix = f"[{self.emotion}] " if self.index == 0 else ""
+        return prefix + (self.text if text is None else text)
 
 
 class SegmentBuilder:
     """Feed text deltas in order; collect finished segments."""
 
     def __init__(self) -> None:
-        self.emotion = DEFAULT_EMOTION
+        self.emotion: str | None = None
         self.pending = ""  # text of the current segment, not yet emitted
         self.tag: str | None = None  # characters after an unclosed '['
         self.count = 0
@@ -88,9 +87,10 @@ class SegmentBuilder:
         name = self.tag.strip().lower()
         self.tag = None
         if name in EMOTIONS:
-            if name != self.emotion:
-                self._emit(out)  # a new emotion starts a new segment
+            if self.emotion is None and not WORD.search(self.pending):
                 self.emotion = name
+            if self._ends_sentence():
+                self._emit(out)
         # an unknown tag is dropped: it must not be spoken
 
     def _take(self, ch: str, out: list[Segment]) -> None:
@@ -128,5 +128,39 @@ class SegmentBuilder:
         text = " ".join(self.pending.split())
         self.pending = ""
         if WORD.search(text):
+            if self.emotion is None:
+                self.emotion = DEFAULT_EMOTION
             out.append(Segment(self.count, self.emotion, text))
             self.count += 1
+
+
+class LiveText:
+    """Strip bracketed controls across delta boundaries and keep the leading style."""
+    def __init__(self):
+        self.pending = ""
+        self.emotion = None
+
+    def feed(self, delta: str, final: bool = False) -> str:
+        self.pending += delta
+        output = []
+        while self.pending:
+            before, opening, tail = self.pending.partition("[")
+            output.append(before)
+            if before.strip() and self.emotion is None:
+                self.emotion = DEFAULT_EMOTION
+            self.pending = ""
+            if not opening:
+                break
+            name, close, rest = tail.partition("]")
+            if len(name) <= MAX_TAG_CHARS and "[" not in name and "\n" not in name:
+                if close:
+                    if self.emotion is None and name.strip().lower() in EMOTIONS:
+                        self.emotion = name.strip().lower()
+                    self.pending = rest
+                    continue
+                if not final:
+                    self.pending = opening + tail
+                    break
+            output.append(opening)
+            self.pending = tail
+        return "".join(output)

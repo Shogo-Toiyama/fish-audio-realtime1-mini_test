@@ -168,3 +168,48 @@ def test_reply_error_is_reported(tmp_path):
         await b.wait_for("metrics", reply=1)  # the reply is closed, the call goes on
 
     asyncio.run(call(scenario, tmp_path, FakeState(thinker_error="prompt exceeds the Fish Thinker context budget")))
+
+def test_live_tts_receives_text_before_sentence_end(tmp_path, monkeypatch):
+    from backend import fakes
+
+    original = fakes.tts_app
+    requests = []
+
+    async def live(request):
+        ws = web.WebSocketResponse()
+        await ws.prepare(request)
+        config = await ws.receive_json()
+        pieces = []
+        requests.append((config, pieces))
+        while True:
+            msg = await ws.receive_json()
+            if msg["type"] == "end":
+                break
+            pieces.append(msg["text"])
+            await ws.send_bytes(bytes(960))
+        await ws.send_json({"type": "done"})
+        await ws.close()
+        return ws
+
+    def app(state):
+        service = original(state)
+        service.router.add_get("/v1/audio/speech/stream", live)
+        return service
+
+    monkeypatch.setattr(fakes, "tts_app", app)
+
+    async def scenario(browser):
+        await browser.say(silence(0.64) + speech(1.28) + silence(1.0))
+        metrics = await browser.wait_for("metrics", reply=1)
+        assert metrics["tts_mode"] == "live"
+        assert metrics["first_audio_ms"] < metrics["first_segment_ms"]
+        assert len(browser.audio) > 0
+        assert not browser.of("error")
+
+    state = asyncio.run(call(scenario, tmp_path))
+    (request,) = requests
+    config, pieces = request
+    assert config["voice"] == "Ryan" and config["instructions"]
+    assert "".join(pieces).split() == "Hi there, it's great to hear from you! What can I do for you today?".split()
+    assert not state.tts_requests
+

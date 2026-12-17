@@ -5,3 +5,4 @@ __pycache__/
 .env
 .venv-backend/
 backend/runs/
+bench_out/

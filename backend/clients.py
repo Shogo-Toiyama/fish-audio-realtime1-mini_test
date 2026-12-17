@@ -99,6 +99,9 @@ class Speech:
         self.http, self.settings = http, settings
         self.url = settings.tts_url.rstrip("/") + "/v1/audio/speech"
 
+    async def connect_live(self):
+        return await self.http.ws_connect(self.url + "/stream", heartbeat=20)
+
     @staticmethod
     def frame_budget(text: str) -> int:
         """Codec frames (12/s) allowed for ``text``: about twice a slow reading, so a runaway stops early."""

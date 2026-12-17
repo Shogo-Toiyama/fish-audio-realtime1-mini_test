@@ -1,0 +1,86 @@
+--- a/model.py
++++ b/model.py
+@@ -1242,6 +1242,7 @@
+         do_sample: bool = True,
+         repetition_penalty: float = 1.05,
+         chunk_size: int = 12,
++        live_text=None,
+     ) -> Generator[Tuple[np.ndarray, int, dict], None, None]:
+         if self.model.model.tts_model_type != "custom_voice":
+             raise ValueError("Loaded model does not support custom voice generation")
+@@ -1259,6 +1260,9 @@
+ 
+         from .streaming import fast_generate_streaming
+ 
++        if live_text is not None and non_streaming_mode:
++            raise ValueError("Live text requires non_streaming_mode=False")
++
+         m, talker, config, tie, tam, tth, tpe = self._prepare_generation_custom(
+             text=text,
+             language=language,
+@@ -1292,6 +1296,7 @@
+             do_sample=do_sample,
+             repetition_penalty=repetition_penalty,
+             chunk_size=chunk_size,
++            live_text=live_text,
+         ):
+             all_codes.append(codec_chunk)
+             n_new = codec_chunk.shape[0]
+--- a/streaming.py
++++ b/streaming.py
+@@ -33,6 +33,7 @@
+     do_sample: bool = True,
+     repetition_penalty: float = 1.05,
+     chunk_size: int = 12,
++    live_text=None,
+ ) -> Generator[Tuple[torch.Tensor, dict], None, None]:
+     """
+     Streaming autoregressive generation with CUDA-graphed predictor and talker.
+@@ -78,7 +79,8 @@
+     gen_step = out.generation_step
+ 
+     logits = out.logits[:, -1, :]
+-    suppress_eos = min_new_tokens > 0
++    text_finished = live_text is None
++    suppress_eos = min_new_tokens > 0 or not text_finished
+     token = sample_logits(
+         logits,
+         temperature=temperature,
+@@ -122,7 +124,17 @@
+             codec_hiddens.append(predictor_codec_embeds[i](codebook_token_ids[i].unsqueeze(0).unsqueeze(0)))
+         inputs_embeds = torch.cat(codec_hiddens, dim=1).sum(1, keepdim=True)
+ 
+-        if gen_step < trailing_text_hiddens.shape[1]:
++        # The initial last embedding is text EOS. Defer it until the producer closes.
++        if live_text is not None and gen_step >= trailing_text_hiddens.shape[1] - 1:
++            if text_finished:
++                inputs_embeds = inputs_embeds + tts_pad_embed
++            else:
++                embedding = next(live_text, None)
++                if embedding is None:
++                    text_finished = True
++                    embedding = trailing_text_hiddens[:, -1:]
++                inputs_embeds = inputs_embeds + embedding
++        elif gen_step < trailing_text_hiddens.shape[1]:
+             inputs_embeds = inputs_embeds + trailing_text_hiddens[:, gen_step].unsqueeze(1)
+         else:
+             inputs_embeds = inputs_embeds + tts_pad_embed
+@@ -140,7 +152,7 @@
+             history = torch.stack(all_first_tokens)
+             logits = apply_repetition_penalty(logits, history, repetition_penalty)
+ 
+-        suppress_eos = len(all_first_tokens) < min_new_tokens
++        suppress_eos = not text_finished or len(all_first_tokens) < min_new_tokens
+         token = sample_logits(
+             logits.squeeze(0),
+             temperature=temperature,
+@@ -172,6 +184,9 @@
+             chunk_count += 1
+             chunk_start = time.time()
+ 
++    if live_text is not None and (not text_finished or token.item() != eos_id):
++        raise RuntimeError("Live generation hit a length limit")
++
+     # --- Yield final partial chunk ---
+     if chunk_buffer:
+         torch.cuda.synchronize()

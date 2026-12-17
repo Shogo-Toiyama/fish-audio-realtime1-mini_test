@@ -20,7 +20,7 @@ def test_tags_and_sentences():
     for seed in range(20):
         assert segments_of(text, seed=seed) == [
             ("happy", "That's amazing news, congratulations!"),
-            ("excited", "I can tell how thrilled you are, and you deserve it."),
+            ("happy", "I can tell how thrilled you are, and you deserve it."),
         ]
 
 
@@ -47,8 +47,17 @@ def test_bracket_that_is_not_a_tag_is_kept():
     assert segments_of(text) == [("neutral", "Use the [square bracket notation for arrays] here.")]
 
 
-def test_emotion_change_mid_sentence_cuts():
-    assert segments_of("[happy] Great, [serious] but careful.") == [("happy", "Great,"), ("serious", "but careful.")]
+def test_later_tags_do_not_change_the_reply_emotion():
+    text = ("[calm]Yes, I know Osaka.[happy]Dotonbori is a famous place there, with lots of lights and food."
+            "[calm]Is there a place you like?")
+    for seed in range(20):
+        assert segments_of(text, seed=seed) == [
+            ("calm", "Yes, I know Osaka."),
+            ("calm", "Dotonbori is a famous place there, with lots of lights and food."),
+            ("calm", "Is there a place you like?"),
+        ]
+    assert segments_of("[happy] Great, [serious] but careful.") == [("happy", "Great, but careful.")]
+    assert segments_of("Hello there. [happy] Bye.") == [("neutral", "Hello there."), ("neutral", "Bye.")]
 
 
 def test_long_sentence_is_split_at_clause():
