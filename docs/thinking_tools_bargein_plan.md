@@ -1,6 +1,6 @@
 # Design: switching thinking per reply, tool calls, progress updates, resumable barge-in and eager drafts
 
-2026-12-17. Covers the call agent's reply handling ([backend/session.py](../backend/session.py)), the Thinker server (sglang-omni and its patch) and the browser playback. Prompt presets are already implemented; everything else here is not.
+2026-12-17. Covers the call agent's reply handling ([backend/session.py](../backend/session.py)), the Thinker server (sglang-omni and its patch) and browser playback. Prompt presets and local playback and interruption handling are implemented. The next phase is request-level thinking and two-pass replies.
 
 ## Goals
 
@@ -69,8 +69,8 @@ The Thinker itself decides in pass 1. There is no separate classification call.
 4. The assistant text kept in the history is "preamble + answer", limited to what the caller actually heard.
 
 Changes needed:
-- `OUTPUT_RULES` must allow `[think]` as the one exception to the bracket rule, and `SegmentBuilder` must recognize it.
-- `Reply` gets a stage (`routing` / `thinking` / `answering`) and holds pass 2's request. A barge-in stops both.
+- Add the `[think]` exception to the pass-1 prompt. The reply router consumes the marker before sending text to `SegmentBuilder` or TTS.
+- `Reply` gets a stage (`routing` / `thinking` / `answering`). A pause holds playback while the reply keeps running. An interruption that commits cancels all generation and synthesis owned by the old reply.
 
 Metrics to add: `routed_to_think`, `preamble_first_audio_ms`, `thinking_ms` (pass 2 start to first text) and `answer_first_audio_ms`. These show how much of the wait the preamble audio (1–2 s) hides.
 
@@ -89,6 +89,14 @@ Rejected alternatives:
 Job: id, kind(tool / llm), args, started_at, state(running / done / failed / cancelled),
      progress_events[], result, spoken_updates[]
 ```
+
+### First tool: web search
+
+- Expose `web_search` with one argument, `query`, a short search phrase. The Thinker uses it when the caller asks to look something up or when the answer depends on current information. For example, the caller asks whether a new Python version has shipped, the Thinker says it will check, and the backend runs the search after the caller's turn is confirmed.
+- Implement one search request per tool call through the backend's existing `aiohttp` client. [Brave Web Search](https://api-dashboard.search.brave.com/documentation/services/web-search) is the initial provider candidate. Read the API key from backend configuration and send only the query to the provider. Advertise `web_search` to the Thinker when search is configured.
+- Validate the tool name and query before creating the job. Return up to five results with a title, URL and short snippet, within a fixed text budget. Pass snippets to the Thinker as external source material. The Thinker writes a short spoken answer grounded in those results. Show the sources in the browser with clickable titles and have the spoken answer name relevant sources when useful.
+- Report `started`, `done` or `failed` from the actual request. Handle no results and provider errors or timeouts with a short spoken status. A search that finishes during an interruption delivers its result through the call-wide job rules in section 6.
+- In D, use a fake search provider to test a grounded answer, no results, timeout and interruption during search. With the provider configured and the patched Thinker available, run one end-to-end call to check the preamble, answer and source links. In F, verify that discarded eager drafts make zero search requests.
 
 ## 4. Progress updates (Claude Haiku 5.5)
 
@@ -131,11 +139,12 @@ Resuming (section 6) needs three things from this: the resume point ("back to th
 
 ### Design
 
-- **Record while speaking, not at the end.** `_live_reply` appends to `reply.spoken` as audio is sent, so a barge-in at any moment has a record. The final record at `done` replaces the provisional one.
+- **Record during synthesis.** `_live_reply` keeps a running record of the input text, PCM and marks for the utterance. The browser acknowledges each pause with its exact render cursor. The reply keeps the furthest rendered position even when playback rewinds.
 - **The TTS server reports alignment marks.** With each PCM chunk, the live TTS server sends `{"type": "mark", "text_chars": N, "audio_samples": M}`: how many characters of the input text had been consumed when the chunk's audio was generated. This is cheap, because the generation loop already knows which text step it is on.
 - **Correct for the lead.** Text is consumed before it is pronounced, so the consumption position alone overstates what was said. Measure the lag offline: run Whisper word timestamps on the bench_out/live recordings and compare them with the marks. Subtract the measured lag, then round down to a word start.
 - **Be conservative.** When in doubt, report fewer words as heard. Repeating a word on resume is better than skipping one, and a history that claims less is safer than one that claims words never spoken.
 - **Map playback to text.** The backend already receives the browser's played position (`played_ms`). Find the last mark at or before it, apply the lag correction, and get the character offset that was heard. Resume, history and the unspoken rest all come from this one offset.
+- **Display text as it plays.** Reveal complete words on the browser's playback reports. Keep the visible prefix during pauses and rewinds. When the voice provides no marks, estimate word timing for the display and keep the existing conservative history calculation.
 - **Sentence-mode TTS** (the HTTP fallback) keeps per-segment timing; apply the same word rounding inside the segment that was cut.
 
 ### Done when
@@ -152,15 +161,14 @@ Resuming (section 6) needs three things from this: the resume point ("back to th
    - The server keeps the Thinker generation, TTS and jobs running. New audio is still sent and waits in the browser's queue.
    - To the caller, the agent goes quiet as fast as it does now.
 2. **`turn_end` (decide)**
-   - The caller spoke briefly (under about 0.5 s): treat it as a false alarm and resume at once.
-   - Longer: let the Thinker decide. The prompt says: "You were interrupted mid-reply. The part not yet spoken is '…'. If you should continue, return only `[resume]`; otherwise give a new reply." Only the Thinker, which hears the audio, can tell a backchannel ("uh-huh") from a correction ("wait, no").
-   - The check costs one Thinker call (about 1 s), far less than rebuilding the reply.
+   - Let the Thinker decide from the caller audio, including brief turns such as "wait" or "no". It returns only `[resume]` for a backchannel. For a new turn, its response stream becomes the new answer once the backend commits the interruption.
+   - Allow up to six seconds for the decision. A newer turn start cancels the pending decision and keeps the audio paused until the latest turn ends. Measure the decision latency on real calls before considering a duration shortcut.
 3. **Resume**
    - If playback stopped mid-word, step back to the start of the word. If the pause was long (over about 2 s), restart the sentence.
    - The caller's audio does not go into the history.
 4. **Commit**
-   - `flush` the queue and stop generating the reply. Keep in the history what the caller actually heard (the existing `_heard` as is).
-   - Keep the unspoken rest of the text for a while (about 30 s). If the caller says "go on", continue from there without regenerating.
+   - `flush` the queue and stop generating the reply. Record the rendered prefix from the playback cursor and available word marks.
+   - Keep the generated, unspoken text for 30 seconds. If the Thinker recognizes a later request to continue, synthesize the saved text directly.
 
 ### Jobs are not stopped by a barge-in
 
@@ -223,13 +231,21 @@ ATD sends `eager` shortly before it confirms `turn_end`. Starting pass 1 at `eag
 | A | Barge-in pause and resume, with the repeated barge-in tests (section 6) | session.py, app.js, player-worklet.js | Not needed |
 | B | Thinking per request (section 1) | sglang-omni patch | Deploy needed |
 | C | Two passes with `[think]` (section 2) | session.py, prompts.py, speech.py | Real-call check after B is deployed |
-| D | Receiving and running tool calls (section 3) | patch, clients.py, session.py | Deploy needed |
+| D | Receiving tool calls and shipping `web_search` as the first tool (section 3) | Thinker patch, backend tool runner and config, session.py, app.js | Thinker patch needs deployment. The search request runs from the backend |
 | E | Progress updates (section 4) | new module (jobs and scheduler), Haiku 5.5 | Not needed (uses the Haiku API) |
 | F | Eager drafts (section 7) | session.py | Not needed |
 
-- A0 and A go together: A's resume point and history depend on A0. The backend part of A0 (recording while speaking, using marks) can be built against fake marks first.
+- The local A0 and A implementation runs via `python -m backend.server --fake`. The fake Live TTS emits deterministic word-end marks. Run `python -m pytest` for the backend and `node --test frontend/tests/player-worklet.test.cjs` for pause, rewind and flush at the PCM level.
+- With an unmarked Live TTS stream, resume from the stop cursor and record a completed utterance after it has fully played. The production TTS mark producer and real-model validation are still pending.
 - A, E and F can be built against the local fakes (`backend/fakes.py`). With a fake Thinker that returns `[think]`, `[resume]` and tool calls, fake jobs with delays and progress events, and the fake ATD's `eager` events, even the timing can be tested.
-- Deploy the server changes of A0, B and D together in one deploy and rebuild the snapshots. Modal deploys, snapshots and real-call measurements are run by the user, after the pending changes are listed and approved.
+- Verify B and C together on Modal once they pass local tests. A0's production marks and D's web search ship in their own phases. List the affected services and snapshot work before the B/C deployment.
+
+### Next phase: request-level thinking and two-pass replies (B/C)
+
+1. **Patch the pinned Thinker source.** Trace native chat request parsing, template construction, generation and output filtering. Resolve `enable_thinking` once per request and carry it through each stage. An omitted value inherits the server default. Check the actual checkpoint template with previous assistant turns and compare omitted, `false` and `true` on the same instance, in streaming and non-streaming mode. Test overlapping requests with different values and a thinking run that runs out of tokens before `</think>`.
+2. **Wire the backend against fakes.** Enable routing once the endpoint supports the request field. Keep pass 1 and interruption decisions explicitly thinking-off when using the patched server. Inspect the leading SSE text only until `[think]` is recognized or ruled out, then keep ordinary replies streaming through the current TTS path. Test split markers. On `[think]`, speak its short preamble and start pass 2 with thinking on. Give pass 2 the original context and the preamble already queued for speech. Queue the answer after the preamble on the same playback timeline. Keep usage and latency per request, and produce a short spoken fallback if pass 2 fails or yields no speakable text.
+3. **Check interactions locally before deployment.** Verify that a simple reply makes one request, a routed reply makes two, the control marker and reasoning never reach the browser transcript or TTS, and the preamble and answer appear in playback order. Pause during the preamble and while waiting for pass 2, then exercise both resume and commit. A resume reuses the active requests and buffered audio. A commit cancels the old reply and uses the rendered prefix for history.
+4. **Validate with one Modal deployment window.** Prepare the deployment diff and a warm baseline for simple calls. After deployment, exercise omitted/false/true directly against the same Thinker endpoint, then call through the browser with simple and reasoning prompts. Record routing choice, pass-2 time to first speakable text, and time from turn end to actual playback of the preamble and answer. Compare the silence between preamble and answer and the ordinary-call first-audio latency against the baseline. Include a follow-up turn and an interruption during thinking. Check the health of Thinker, TTS and ATD and stop the test containers when the test window ends.
 
 ## Open questions and measurements
 

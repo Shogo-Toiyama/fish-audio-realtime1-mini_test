@@ -7,6 +7,7 @@ import base64
 import io
 import json
 import wave
+from collections import deque
 
 import aiohttp
 import numpy as np
@@ -43,20 +44,40 @@ class Browser:
         self.audio = bytearray()
         self.played_ms = 0.0
         self.autoplay = True  # report everything received as played at once
+        self.paused = False
+        self.end_ms = 0.0
+        self.unreported_ms = 0.0
         self.reader = asyncio.create_task(self._read())
 
     async def _read(self) -> None:
         async for message in self.ws:
             if message.type == aiohttp.WSMsgType.BINARY:
                 self.audio += message.data
-                if self.autoplay:
-                    await self.play(len(message.data) / 2 / 24)
+                self.end_ms += len(message.data) / 2 / 24
+                if self.autoplay and not self.paused:
+                    await self.play(self.end_ms - self.played_ms)
             elif message.type == aiohttp.WSMsgType.TEXT:
-                self.events.append(json.loads(message.data))
+                event = json.loads(message.data)
+                if event["type"] == "pause":
+                    self.paused = True
+                    self.played_ms += self.unreported_ms
+                    self.unreported_ms = 0.0
+                    await self.ws.send_json({"type": "paused", "id": event["id"],
+                                             "samples": round(self.played_ms * 24)})
+                elif event["type"] in ("resume", "flush"):
+                    self.paused = False
+                    if event["samples"] is not None:
+                        self.played_ms = event["samples"] / 24
+                    if event["type"] == "flush":
+                        self.end_ms = self.played_ms
+                    elif self.autoplay:
+                        await self.play(self.end_ms - self.played_ms)
+                self.events.append(event)
 
     async def play(self, ms: float) -> None:
-        self.played_ms += ms
-        await self.ws.send_str(json.dumps({"type": "played", "ms": self.played_ms}))
+        assert not self.paused
+        self.played_ms = min(self.end_ms, self.played_ms + ms)
+        await self.ws.send_json({"type": "played", "samples": round(self.played_ms * 24)})
 
     async def say(self, pcm: bytes) -> None:
         for i in range(0, len(pcm), 2 * FRAME):
@@ -75,10 +96,10 @@ class Browser:
         return await asyncio.wait_for(poll(), timeout)
 
 
-async def call(scenario, tmp_path, state: FakeState | None = None) -> FakeState:
+async def call(scenario, tmp_path, state: FakeState | None = None, *, live: bool = False) -> FakeState:
     state = state or FakeState()
     runners, urls = await start_fakes(state, ports=(0, 0, 0))
-    settings = Settings()
+    settings = Settings(tts_live=live)
     settings.atd_url, settings.thinker_url, settings.tts_url = urls["atd"], urls["thinker"], urls["tts"]
     runner = web.AppRunner(make_app(settings, fake=True, runs=tmp_path))
     await runner.setup()
@@ -146,12 +167,14 @@ def test_barge_in_keeps_only_what_was_heard(tmp_path):
         await b.wait_for("segment", reply=1, index=1)  # the second sentence has started
         await b.play(1200)  # the caller heard 1.2 s of the agent
         await b.say(speech(1.0))
+        await b.wait_for("pause")
+        assert not b.of("flush")
+        await b.say(silence(1.0))
         barge = await b.wait_for("barge_in")
         assert b.of("flush")
         assert barge["heard"].startswith("[happy] Hi there")
         assert barge["heard"].endswith("...")
         b.autoplay = True
-        await b.say(silence(1.0))
         await b.wait_for("metrics", reply=2)
 
     state = asyncio.run(call(scenario, tmp_path))
@@ -270,7 +293,6 @@ def test_api_hangup_skips_modal_in_fake_mode(tmp_path):
 def test_live_tts_receives_text_before_sentence_end(tmp_path, monkeypatch):
     from backend import fakes
 
-    original = fakes.tts_app
     requests = []
 
     async def live(request):
@@ -290,7 +312,7 @@ def test_live_tts_receives_text_before_sentence_end(tmp_path, monkeypatch):
         return ws
 
     def app(state):
-        service = original(state)
+        service = web.Application()
         service.router.add_get("/v1/audio/speech/stream", live)
         return service
 
@@ -304,7 +326,7 @@ def test_live_tts_receives_text_before_sentence_end(tmp_path, monkeypatch):
         assert len(browser.audio) > 0
         assert not browser.of("error")
 
-    state = asyncio.run(call(scenario, tmp_path))
+    state = asyncio.run(call(scenario, tmp_path, live=True))
     (request,) = requests
     config, pieces = request
     assert config["voice"] == "Ryan" and config["instructions"]
@@ -350,3 +372,164 @@ def test_prompts_endpoint(tmp_path):
     data = asyncio.run(run())
     assert [p["id"] for p in data["presets"]] == ["expert", "casual"]
     assert "[neutral]" in data["output_rules"] and data["max_chars"] == 8000
+
+
+def test_live_interruption_uses_ack_before_synthesis_finishes(tmp_path):
+    async def scenario(b: Browser) -> None:
+        b.autoplay = False
+        await b.say(speech(0.96) + silence(0.64))
+        async with asyncio.timeout(3):
+            while b.end_ms < 600:
+                await asyncio.sleep(0.01)
+        assert not b.of("metrics", reply=1)
+        await b.play(150)
+        b.unreported_ms = 300  # the worklet renders to 450 ms before applying pause
+        await b.say(speech(0.32) + silence(0.64))
+        event = await b.wait_for("barge_in", reply=1)
+        assert event["heard"] == "[happy] Hi there,..."
+        assert b.of("flush")[0]["samples"] == 450 * 24
+        assert not b.of("resume")
+        assert not b.of("error")
+
+    # A short correction commits even though the fake backchannel heuristic would resume it.
+    state = FakeState(thinker_delay_s=0.06, tts_speed=8,
+                      decision_replies=deque(["[calm] I understand the correction."]))
+    state = asyncio.run(call(scenario, tmp_path, state, live=True))
+    assert state.thinker_requests[1]["messages"][2]["content"] == "[happy] Hi there,..."
+    assert len(state.thinker_requests) == 2
+
+
+def test_two_backchannels_reuse_live_audio_and_exclude_caller_audio(tmp_path):
+    async def scenario(b: Browser) -> None:
+        b.autoplay = False
+        await b.say(speech(0.96) + silence(0.64))
+        await b.wait_for("metrics", reply=1)
+        await b.play(450)
+        await b.say(speech(0.32) + silence(0.64))
+        first = await b.wait_for("resume", id=1)
+        assert first["samples"] == 400 * 24
+        await b.play(275)
+        await b.say(speech(0.32) + silence(0.64))
+        second = await b.wait_for("resume", id=2)
+        assert second["samples"] == 600 * 24
+        assert not b.of("flush")
+        assert len(b.of("reply_start")) == 1
+        await b.play(b.end_ms - b.played_ms)
+        await b.say(speech(0.96) + silence(0.64))
+        await b.wait_for("metrics", reply=2)
+
+    state = asyncio.run(call(scenario, tmp_path, FakeState(tts_speed=8), live=True))
+    assert len(state.thinker_requests) == 4
+    final = state.thinker_requests[-1]["messages"]
+    assert [msg["role"] for msg in final] == ["system", "user", "assistant", "user"]
+    assert final[2]["content"] == "[happy] Hi there, it's great to hear from you! What can I do for you today?"
+
+
+def test_repeated_barge_in_drops_in_flight_decision(tmp_path):
+    async def scenario(b: Browser):
+        b.autoplay = False
+        await b.say(speech(0.96) + silence(0.64))
+        await b.wait_for("metrics", reply=1)
+        await b.play(450)
+        await b.say(speech(0.32) + silence(0.64))
+        async with asyncio.timeout(3):
+            while len(state.thinker_requests) < 2:
+                await asyncio.sleep(0.01)
+        await b.say(speech(0.32))
+        await asyncio.sleep(state.decision_delay_s + 0.1)
+        assert len(b.of("pause")) == 1
+        assert not b.of("resume") and not b.of("flush")
+        await b.say(silence(0.64))
+        await b.wait_for("resume", id=1)
+        assert not b.of("barge_in")
+        assert len(b.of("reply_start")) == 1
+
+    state = FakeState(decision_delay_s=0.25, thinker_delay_s=0.005, tts_speed=8,
+                      decision_replies=deque(["[calm] This decision is stale.", "[resume]"]))
+    asyncio.run(call(scenario, tmp_path, state, live=True))
+    assert len(state.thinker_requests) == 3
+
+
+def test_resume_while_waiting_for_first_audio(tmp_path):
+    async def scenario(b: Browser):
+        await b.say(speech(0.96) + silence(0.64))
+        await b.wait_for("reply_start", reply=1)
+        assert not b.audio
+        await b.say(speech(0.32) + silence(0.64))
+        resumed = await b.wait_for("resume", id=1)
+        assert resumed["samples"] == 0
+        metrics = await b.wait_for("metrics", reply=1)
+        assert metrics["first_audio_ms"] > 0
+        assert len(b.of("reply_start")) == 1
+
+    state = asyncio.run(call(scenario, tmp_path, FakeState(thinker_delay_s=0.035, tts_speed=8), live=True))
+    assert len(state.thinker_requests) == 2
+
+
+def test_go_on_replays_saved_remainder_without_regenerating(tmp_path):
+    async def scenario(b: Browser):
+        b.autoplay = False
+        await b.say(speech(0.96) + silence(0.64))
+        await b.wait_for("metrics", reply=1)
+        await b.play(450)
+        await b.say(speech(0.96) + silence(0.64))
+        await b.wait_for("barge_in", reply=1)
+        await b.wait_for("metrics", reply=2)
+        await b.play(b.end_ms - b.played_ms)
+        await b.say(speech(0.32) + silence(0.64))
+        await b.wait_for("metrics", reply=3)
+        assert b.of("segment", reply=3)[0]["text"] == "it's great to hear from you!"
+        assert not b.of("error")
+
+    state = asyncio.run(call(scenario, tmp_path, FakeState(tts_speed=8, decision_replies=deque([
+        "[calm] Of course.", "[continue]",
+    ])), live=True))
+    assert len(state.thinker_requests) == 3
+
+
+def test_sentence_restart_preserves_heard_history_after_rewinding(tmp_path, monkeypatch):
+    monkeypatch.setattr("backend.session.RESTART_SENTENCE_AFTER", 0)
+
+    async def scenario(b: Browser):
+        b.autoplay = False
+        await b.say(speech(0.96) + silence(0.64))
+        await b.wait_for("metrics", reply=1)
+        await b.play(2050)
+        await b.say(speech(0.32) + silence(0.64))
+        resumed = await b.wait_for("resume", id=1)
+        assert resumed["samples"] == 1600 * 24
+        await b.play(100)
+        await b.say(speech(0.96) + silence(0.64))
+        barge = await b.wait_for("barge_in", id=2)
+        assert barge["heard"] == "[happy] Hi there, it's great to hear from you! What can..."
+
+    state = FakeState(tts_speed=8, decision_replies=deque(["[resume]", "[calm] Understood."]))
+    asyncio.run(call(scenario, tmp_path, state, live=True))
+
+
+def test_transcript_follows_playback_and_freezes_on_interruption(tmp_path):
+    async def scenario(b: Browser):
+        b.autoplay = False
+        await b.say(speech(0.96) + silence(0.64))
+        await b.wait_for("metrics", reply=1)
+        assert b.of("segment", reply=1)
+        assert not b.of("transcript", reply=1)  # generated and buffered, but not played
+        await b.play(210)
+        await b.wait_for("transcript", reply=1, text="Hi")
+        await b.play(215)
+        await b.wait_for("transcript", reply=1, text="Hi there,")
+        await b.say(speech(0.32) + silence(0.64))
+        await b.wait_for("resume", id=1)
+        assert [e["text"] for e in b.of("transcript", reply=1)] == ["Hi", "Hi there,"]
+        await b.play(230)
+        await b.wait_for("transcript", reply=1, text="Hi there, it's")
+        await b.say(speech(0.96) + silence(0.64))
+        interrupted = await b.wait_for("barge_in", reply=1)
+        assert interrupted["heard"] == "[happy] Hi there, it's..."
+        await b.wait_for("metrics", reply=2)
+        assert [e["text"] for e in b.of("transcript", reply=1)] == ["Hi", "Hi there,", "Hi there, it's"]
+        await b.play(b.end_ms - b.played_ms)
+        await b.wait_for("transcript", reply=2, text="Okay.")
+
+    state = FakeState(tts_speed=8, decision_replies=deque(["[resume]", "[neutral] Okay."]))
+    asyncio.run(call(scenario, tmp_path, state, live=True))

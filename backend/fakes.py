@@ -5,8 +5,8 @@ They speak the same protocols as the real services and reject what those reject:
 - ATD: ``/v1/atd/session?sr=16000`` WebSocket, one tick per 320 ms of received audio. Turns are
   found by loudness (a stand-in for the model): speech opens a turn, two quiet ticks end it.
 - Thinker: ``/v1/chat/completions`` with only the fields sglang-omni's Fish Thinker accepts, the
-  message rules of its frontend, and SSE deltas of a canned, emotion-tagged reply.
-- TTS: ``/v1/audio/speech`` streaming 24 kHz PCM16 tones (pitch by emotion), ~2x real time.
+  message rules of its frontend, and SSE deltas of a canned reply or interruption decision.
+- TTS: sentence HTTP and live WebSocket streaming of 24 kHz PCM16 tones, with word marks on live.
 
     python -m backend.fakes            # ATD :9301, Thinker :9302, TTS :9303
 """
@@ -18,7 +18,9 @@ import asyncio
 import base64
 import io
 import json
+import re
 import wave
+from collections import deque
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -45,6 +47,8 @@ EMOTION_PITCH = {"happy": 330.0, "excited": 392.0, "sad": 196.0, "empathetic": 2
 class FakeState:
     thinker_requests: list[dict] = field(default_factory=list)
     tts_requests: list[dict] = field(default_factory=list)
+    decision_replies: deque[str] = field(default_factory=deque)
+    decision_delay_s: float = 0.0
     atd_sessions: int = 0
     playing_messages: list[bool] = field(default_factory=list)
     thinker_delay_s: float = 0.02  # between deltas
@@ -175,12 +179,26 @@ async def chat_completions(request: web.Request) -> web.StreamResponse:
         return web.json_response({"error": {"message": str(exc)}}, status=400)
     turn = sum(1 for m in body["messages"] if m["role"] == "user")
     text = REPLIES[(turn - 1) % len(REPLIES)]
+    system = body["messages"][0].get("content")
+    decision = isinstance(system, str) and "Interruption decision." in system
+    if decision:
+        if state.decision_replies:
+            text = state.decision_replies.popleft()
+        elif "[resume]" in system:
+            # The fake only has loudness, so a single voiced tick stands in for a backchannel.
+            encoded = body["messages"][-1]["content"][0]["input_audio"]["data"]
+            with wave.open(io.BytesIO(base64.b64decode(encoded))) as wav:
+                pcm = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2")
+            if np.count_nonzero(np.abs(pcm.astype(np.int32)) > 1600) < 0.5 * 16000:
+                text = "[resume]"
     if not body.get("stream"):
         return web.json_response({"choices": [{"index": 0, "message": {"role": "assistant", "content": text},
                                                "finish_reason": "stop"}]})
     response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
     await response.prepare(request)
     try:
+        if decision and state.decision_delay_s:
+            await asyncio.sleep(state.decision_delay_s)
         for i in range(0, len(text), 3):
             delta = {"choices": [{"index": 0, "delta": {"content": text[i : i + 3]}, "finish_reason": None}]}
             await response.write(f"data: {json.dumps(delta)}\n\n".encode())
@@ -231,6 +249,38 @@ async def speech(request: web.Request) -> web.StreamResponse:
     return response
 
 
+FAKE_WORD_SAMPLES = 4800  # 200 ms per word
+
+async def live_speech(request: web.Request) -> web.StreamResponse:
+    state: FakeState = request.app["state"]
+    ws = web.WebSocketResponse()
+    await ws.prepare(request)
+    pending = ""
+    chars = samples = 0
+    t = np.arange(FAKE_WORD_SAMPLES) / 24000
+    pcm = (0.2 * np.sin(2 * np.pi * 262 * t) * np.sin(np.pi * t / 0.2) * 32767).astype("<i2").tobytes()
+    try:
+        await ws.receive_json()  # voice configuration
+        async for message in ws:
+            msg = message.json()
+            ended = msg["type"] == "end"
+            pending += msg.get("text", "")
+            pattern = r"\s*\S+\s*" if ended else r"\s*\S+\s+"
+            while match := re.match(pattern, pending):
+                chars += match.end()
+                pending = pending[match.end():]
+                samples += FAKE_WORD_SAMPLES
+                await ws.send_bytes(pcm)
+                await ws.send_json({"type": "mark", "text_chars": chars, "audio_samples": samples})
+                await asyncio.sleep(0.2 / state.tts_speed)
+            if ended:
+                await ws.send_json({"type": "done"})
+                break
+    except (ConnectionResetError, asyncio.CancelledError):
+        pass
+    return ws
+
+
 # ------------------------------------------------------------------------- apps
 
 
@@ -251,7 +301,8 @@ def thinker_app(state: FakeState) -> web.Application:
 def tts_app(state: FakeState) -> web.Application:
     app = web.Application()
     app["state"] = state
-    app.add_routes([web.post("/v1/audio/speech", speech), web.get("/health", health)])
+    app.add_routes([web.post("/v1/audio/speech", speech),
+                    web.get("/v1/audio/speech/stream", live_speech), web.get("/health", health)])
     return app
 
 

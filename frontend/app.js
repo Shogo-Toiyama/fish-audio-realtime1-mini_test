@@ -2,8 +2,8 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const call = { ws: null, micCtx: null, playerCtx: null, stream: null, capture: null, player: null, ready: false, wakeAbort: null, hangingUp: false };
-const replies = new Map(); // reply number -> { el, segments: [] }
+const call = { ws: null, micCtx: null, playerCtx: null, stream: null, capture: null, player: null, ready: false, playbackPaused: false, wakeAbort: null, hangingUp: false };
+const replies = new Map();
 let youTurn = null;
 
 function setState(text) { $("state").textContent = text; }
@@ -93,10 +93,10 @@ async function startAudio() {
   call.player.connect(call.playerCtx.destination);
   call.player.port.onmessage = (event) => {
     const msg = event.data;
-    if (msg.type !== "played") return;
+    if (msg.type !== "played" && msg.type !== "paused") return;
     if (!msg.playing) level($("agentLevel"), 0);
     if (call.ws && call.ws.readyState === WebSocket.OPEN) {
-      call.ws.send(JSON.stringify({ type: "played", ms: msg.samples / 24 }));
+      call.ws.send(JSON.stringify({ type: msg.type, id: msg.id, samples: msg.samples }));
     }
   };
 }
@@ -109,7 +109,7 @@ function playAgent(buffer) {
     samples[i] = pcm[i] / 32768;
     sum += samples[i] * samples[i];
   }
-  level($("agentLevel"), Math.sqrt(sum / Math.max(1, pcm.length)));
+  if (!call.playbackPaused) level($("agentLevel"), Math.sqrt(sum / Math.max(1, pcm.length)));
   call.player.port.postMessage({ type: "push", samples }, [samples.buffer]);
 }
 
@@ -124,6 +124,7 @@ function onEvent(ev) {
   switch (ev.type) {
     case "ready":
       call.ready = true;
+      call.playbackPaused = false;
       setState("listening");
       logLine("call started");
       break;
@@ -137,7 +138,7 @@ function onEvent(ev) {
     case "turn":
       logLine(`${ev.event}${ev.how ? ` (${ev.how})` : ""}${ev.trigger ? ` (${ev.trigger})` : ""} @ ${ev.end_ms} ms`);
       if (ev.event === "turn_start") {
-        youTurn = addTurn("you", "You");
+        if (!youTurn) youTurn = addTurn("you", "You");
         youTurn.querySelector(".body").textContent = "speaking…";
         setState("you are speaking");
       } else if (ev.event === "turn_end") {
@@ -154,32 +155,50 @@ function onEvent(ev) {
       const t0 = performance.now();
       const tick = () => { waiting.textContent = `waiting for the Thinker… ${Math.round((performance.now() - t0) / 1000)} s`; };
       tick();
-      replies.set(ev.reply, { el, segments: [], waiting, timer: setInterval(tick, 1000) });
+      replies.set(ev.reply, { el, waiting, timer: setInterval(tick, 1000) });
       break;
     }
-    case "segment": {
+    case "segment":
+      if (!call.playbackPaused) setState("agent is speaking");
+      break;
+    case "transcript": {
       const reply = replies.get(ev.reply);
-      if (!reply) break;
+      if (!reply || reply.interrupted) break;
       stopWaiting(reply);
-      const span = document.createElement("span");
-      span.className = "seg";
-      span.innerHTML = `<span class="emo"></span><span class="text"></span>`;
-      span.querySelector(".emo").textContent = ev.emotion;
-      span.querySelector(".text").textContent = ev.text;
-      reply.el.querySelector(".body").append(span);
-      reply.segments.push(span);
-      setState("agent is speaking");
+      if (!reply.text) {
+        const emotion = document.createElement("span");
+        emotion.className = "emo";
+        emotion.textContent = ev.emotion;
+        reply.text = document.createElement("span");
+        reply.el.querySelector(".body").append(emotion, reply.text);
+      }
+      reply.text.textContent = ev.text;
       $("transcript").scrollTop = $("transcript").scrollHeight;
       break;
     }
+    case "pause":
+    case "resume":
     case "flush":
-      if (call.player) call.player.port.postMessage({ type: "flush" });
-      level($("agentLevel"), 0);
+      call.playbackPaused = ev.type === "pause";
+      if (call.player) call.player.port.postMessage(ev);
+      if (ev.type === "resume") {
+        if (youTurn) youTurn.remove();
+        youTurn = null;
+        setState("agent is speaking");
+        logLine(`agent resumed after ${ev.paused_ms} ms`);
+      } else {
+        level($("agentLevel"), 0);
+      }
       break;
     case "barge_in": {
       logLine("barge-in: agent stopped");
       const reply = replies.get(ev.reply);
       if (reply) {
+        reply.interrupted = true;
+        const text = reply.text?.textContent.trimEnd();
+        if (text && !/[.!?…。！？]["'”’）)\]」』】]*$/u.test(text)) {
+          reply.text.textContent = text + "...";
+        }
         const note = document.createElement("div");
         note.className = "metrics";
         note.textContent = `interrupted — the caller heard: ${ev.heard || "(nothing)"}`;
@@ -200,7 +219,7 @@ function onEvent(ev) {
       line.className = "metrics";
       line.textContent = `after turn end: ${parts.join(" · ")}`;
       reply.el.append(line);
-      setState("listening");
+      if (!call.playbackPaused) setState("listening");
       break;
     }
     case "error": {

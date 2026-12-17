@@ -5,11 +5,12 @@
 
 WebSocket ``/ws`` protocol
   browser -> server  binary: caller audio, 16 kHz mono PCM16 (any frame size, in order)
-                     text:   {"type": "played", "ms": <agent audio played in total, ms>}
+                     text:   {"type": "played", "samples": <playback cursor>}
+                             {"type": "paused", "id": <pause id>, "samples": <stop cursor>}
                              {"type": "prompt", "persona": <system prompt persona>} (applies from the next reply)
   server -> browser  binary: agent audio, 24 kHz mono PCM16, to be queued for playback
-                     text:   {"type": "flush"} (stop playback now) and events: tick, turn, reply_start,
-                             segment, barge_in, metrics, prompt, error, ready
+                     text:   pause, resume and flush playback commands and events: tick, turn, reply_start,
+                             segment, transcript, barge_in, metrics, prompt, error, ready
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from pathlib import Path
 import aiohttp
 from aiohttp import WSMsgType, web
 
+from .audio import AGENT_RATE
 from .clients import SERVICE_HEALTH, stop_modal_containers, wake_one, wake_up
 from .config import Settings
 from .prompts import MAX_PERSONA_CHARS, OUTPUT_RULES, PRESETS
@@ -45,12 +47,9 @@ class WebSocketOutput:
         if not self.ws.closed:
             await self.ws.send_bytes(pcm)
 
-    async def flush(self) -> None:
-        await self.event({"type": "flush"})
-
     async def event(self, event: dict) -> None:
         event = {"t": round(time.monotonic() - self.started, 3), **event}
-        if self.log_file and event.get("type") != "tick":
+        if self.log_file and event.get("type") not in ("tick", "transcript"):
             self.log_file.write(json.dumps(event) + "\n")
             self.log_file.flush()
         if not self.ws.closed:
@@ -135,7 +134,12 @@ async def websocket(request: web.Request) -> web.WebSocketResponse:
             elif message.type == WSMsgType.TEXT:
                 data = json.loads(message.data)
                 if data.get("type") == "played":
-                    await session.played(float(data.get("ms", 0)))
+                    samples = data.get("samples")
+                    await session.played(samples * 1000 / AGENT_RATE if type(samples) is int
+                                         else float(data.get("ms", 0)))
+                elif data.get("type") == "paused":
+                    if type(data.get("id")) is int and type(data.get("samples")) is int:
+                        await session.paused(data["id"], data["samples"])
                 elif data.get("type") == "prompt":
                     await session.set_persona(data.get("persona", ""))
             elif message.type == WSMsgType.ERROR:

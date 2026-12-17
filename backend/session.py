@@ -1,14 +1,4 @@
-"""One call. The turn detector's events drive the Thinker and the agent's voice.
-
-- ``turn_start``: the caller takes the floor. If the agent is answering or still audible, that is a
-  barge-in: stop generating, flush playback, and keep in the history only what the caller heard.
-- ``turn_end``: the caller is done. Their audio since the turn start goes to the Thinker (no
-  transcription); its streamed text is split into tagged sentences, each synthesized with the
-  emotion of its tag and sent for playback as soon as its first audio exists.
-
-The session does not know the transport: an ``Output`` takes the agent's audio and events, and
-the client reports how much agent audio it has played (``played``).
-"""
+"""Drive a single call from turn detection, generation and browser playback reports."""
 
 from __future__ import annotations
 
@@ -16,8 +6,9 @@ import asyncio
 import contextlib
 import json
 import logging
+import re
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Protocol
@@ -32,12 +23,22 @@ from .speech import DEFAULT_EMOTION, EMOTIONS, LiveText, Segment, SegmentBuilder
 
 log = logging.getLogger("backend.session")
 
+PAUSE_ACK_TIMEOUT = 0.35
+DECISION_TIMEOUT = 6.0
+RESTART_SENTENCE_AFTER = 2.0
+CONTINUATION_TTL = 30.0
+TRANSCRIPT_WORD_MS = 400  # display-only estimate until TTS provides timing
+WORD = re.compile(r"\S+")
+SENTENCE_BREAK = re.compile(r"""[.!?…]+["'”’)\]]*\s+""")
+
+
+def playback_samples(ms: float) -> int:
+    return round(ms * AGENT_RATE / 1000)
+
+
 class Output(Protocol):
     async def audio(self, pcm: bytes) -> None:
         """Agent audio, 24 kHz mono PCM16, to be played after what was sent before."""
-
-    async def flush(self) -> None:
-        """Stop playback now and drop every queued sample."""
 
     async def event(self, event: dict) -> None:
         """A JSON-serializable event for the client (logs, transcript, metrics)."""
@@ -53,11 +54,54 @@ class Turn:
 
 @dataclass
 class Spoken:
-    """A segment on the agent-audio timeline (ms of agent audio since the call began)."""
+    """An utterance or sentence on the PCM timeline with optional word-end marks."""
 
     segment: Segment
     start_ms: float
     end_ms: float | None = None
+    marks: list[tuple[float, int]] = field(default_factory=list)
+    live: bool = False
+    complete: bool = False
+
+    def cut(self, played_ms: float, *, estimate: bool = False) -> int:
+        """Character offset after the last rendered word, with optional display estimation."""
+        if played_ms <= self.start_ms or self.end_ms is None:
+            return 0
+        played_ms = min(played_ms, self.end_ms)
+        if self.complete and played_ms >= self.end_ms:
+            return len(self.segment.text)
+        if self.marks:
+            offset = next((chars for ms, chars in reversed(self.marks) if ms <= played_ms), 0)
+            return max((word.end() for word in WORD.finditer(self.segment.text)
+                        if word.end() <= offset), default=0)
+        if (self.live or not self.complete) and not estimate:
+            return 0
+        words = list(WORD.finditer(self.segment.text))
+        elapsed = played_ms - self.start_ms
+        if self.complete:
+            count = int(len(words) * elapsed / (self.end_ms - self.start_ms))
+        else:
+            if self.live and words and words[-1].end() == len(self.segment.text):
+                words.pop()  # streaming text may end in a partial word
+            count = min(len(words), int(elapsed / TRANSCRIPT_WORD_MS))
+        return words[count - 1].end() if count else 0
+
+    def resume_ms(self, position: float, restart_sentence: bool) -> float:
+        if not self.marks:
+            if self.live:
+                return position
+            if not restart_sentence and self.complete:
+                words = self.segment.text.split()
+                if words and self.end_ms > self.start_ms:
+                    word_ms = (self.end_ms - self.start_ms) / len(words)
+                    return self.start_ms + int((position - self.start_ms) / word_ms) * word_ms
+            return self.start_ms
+        offset = self.cut(position)
+        if restart_sentence:
+            offset = max((m.end() for m in SENTENCE_BREAK.finditer(self.segment.text)
+                          if m.start() + len(m.group().rstrip()) <= offset), default=0)
+        return next((ms for ms, chars in reversed(self.marks)
+                     if ms <= position and len(self.segment.text[:chars].rstrip()) <= offset), self.start_ms)
 
 
 @dataclass
@@ -68,7 +112,24 @@ class Reply:
     task: asyncio.Task | None = None
     spoken: list[Spoken] = field(default_factory=list)
     metrics: dict = field(default_factory=dict)
-    generating: bool = True
+    raw_text: list[str] = field(default_factory=list)
+    heard_ms: float = 0.0
+    text_complete: bool = False
+    transcript: str = ""
+
+
+@dataclass
+class Interruption:
+    id: int
+    reply: Reply
+    started: float
+    position: asyncio.Future[float]
+
+
+@dataclass
+class Continuation:
+    text: str
+    expires: float
 
 
 class Session:
@@ -91,7 +152,12 @@ class Session:
         self.last_reply: Reply | None = None  # most recent, possibly still audible
         self.replies = 0
         self.sent_ms = 0.0  # agent audio handed to the output
-        self.played_ms = 0.0  # agent audio the client has played
+        self.played_ms = 0.0  # current playback cursor, which can rewind
+        self.interruption: Interruption | None = None
+        self.interruption_count = 0
+        self.decision: asyncio.Task | None = None
+        self.continuation: Continuation | None = None
+        self.transitions = asyncio.Lock()
         self.tick_task: asyncio.Task | None = None
         self.closed = False
         self.system_prompt = system_prompt(DEFAULT_PERSONA)
@@ -106,11 +172,12 @@ class Session:
         if self.closed:
             return
         self.closed = True
-        await self._stop_reply()
         if self.tick_task is not None:
             self.tick_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await self.tick_task
+        await self._cancel_decision()
+        await self._stop_reply()
         if self.atd is not None:
             await self.atd.close()
 
@@ -136,14 +203,28 @@ class Session:
             await self.atd.send_audio(pcm)
 
     async def played(self, played_ms: float) -> None:
-        """The client has played ``played_ms`` of agent audio in total."""
-        self.played_ms = max(self.played_ms, float(played_ms))
+        if self.interruption and self.interruption.position.done():
+            return  # the pause acknowledgement is the authoritative stop position
+        self._set_position(played_ms)
         await self._update_playing()
+        if self.last_reply:
+            await self._publish_transcript(self.last_reply)
+
+    def _set_position(self, played_ms: float) -> None:
+        self.played_ms = max(self.played_ms, min(played_ms, self.sent_ms))
+        if self.last_reply is not None:
+            self.last_reply.heard_ms = max(self.last_reply.heard_ms, self.played_ms)
+
+    async def paused(self, id: int, samples: int) -> None:
+        interruption = self.interruption
+        if interruption is not None and interruption.id == id and not interruption.position.done():
+            self._set_position(samples * 1000 / AGENT_RATE)
+            interruption.position.set_result(self.played_ms)
+            await self._publish_transcript(interruption.reply)
 
     @property
     def audible(self) -> bool:
-        """Agent audio that was sent and is not played yet."""
-        return self.played_ms + 1.0 < self.sent_ms
+        return self.interruption is None and self.played_ms + 0.01 < self.sent_ms
 
     async def _update_playing(self) -> None:
         if self.atd is not None:
@@ -171,45 +252,174 @@ class Session:
         kind = event.get("type")
         await self.output.event({"type": "turn", "event": kind, "end_ms": tick.get("end_ms"),
                                  **{k: v for k, v in event.items() if k != "type"}})
-        if kind == "turn_start":
-            self.turn_start_ms = int(event.get("start_ms", tick.get("end_ms", 0)))
-            if self.reply is not None or self.audible:
-                await self._barge_in()
-        elif kind == "turn_end":
-            end_ms = int(tick.get("end_ms", self.caller.end_ms))
-            start_ms = self.turn_start_ms if self.turn_start_ms is not None else end_ms - 3000
-            start_ms = max(0, start_ms - self.settings.turn_audio_lead_ms)
-            self.turn_start_ms = None
-            pcm = self.caller.slice(start_ms, end_ms)
-            if pcm:
-                await self._start_reply(pcm)
+        async with self.transitions:
+            if kind == "turn_start":
+                self.turn_start_ms = int(event.get("start_ms", tick.get("end_ms", 0)))
+                await self._cancel_decision()
+                await self._pause_reply()
+            elif kind == "turn_end":
+                end_ms = int(tick.get("end_ms", self.caller.end_ms))
+                start_ms = self.turn_start_ms if self.turn_start_ms is not None else end_ms - 3000
+                self.turn_start_ms = None
+                pcm = self.caller.slice(max(0, start_ms - self.settings.turn_audio_lead_ms), end_ms)
+                if not pcm:
+                    return
+                # Some detectors can report an end without a preceding start.
+                await self._pause_reply()
+                if self.continuation and time.monotonic() >= self.continuation.expires:
+                    self.continuation = None
+                if self.interruption or self.continuation:
+                    await self._cancel_decision()
+                    self.decision = asyncio.create_task(self._decide(pcm), name="interruption-decision")
+                else:
+                    self._start_reply(pcm)
 
-    async def _barge_in(self) -> None:
-        reply = self.reply or self.last_reply
-        await self._stop_reply()
-        heard = None
-        if reply is not None:
-            heard = self._heard(reply)  # before the queue is dropped: sent_ms still marks its end
-            reply.turn.assistant = heard
-        await self.output.flush()
-        self.sent_ms = self.played_ms  # nothing of the agent is queued any more
+    async def _pause_reply(self) -> None:
+        if self.interruption is not None or self.last_reply is None or not (self.reply or self.audible):
+            return
+        self.interruption_count += 1
+        self.interruption = Interruption(self.interruption_count, self.last_reply, time.monotonic(),
+                                         asyncio.get_running_loop().create_future())
+        await self.output.event({"type": "pause", "id": self.interruption_count, "reply": self.last_reply.number})
         await self._update_playing()
+
+    async def _cancel_decision(self) -> None:
+        task, self.decision = self.decision, None
+        if task is not None:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    async def _decide(self, pcm: bytes) -> None:
+        interruption = self.interruption
+        continuation = self.continuation
+        started = time.monotonic()
+        if interruption:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(asyncio.shield(interruption.position), PAUSE_ACK_TIMEOUT)
+
+        messages = self._messages(pcm)
+        instruction = ("\n\nInterruption decision. Listen to the final caller audio."
+                       " For this turn, the control replies below are exceptions to the spoken output format."
+                       " A control reply contains only its marker, with no emotion tag or spoken words.")
+        controls = {}
+        if interruption:
+            controls["[resume]"] = "resume"
+            parts = self._unspoken(interruption.reply)
+            instruction += (" For a backchannel or an explicit request to keep going, return only [resume]."
+                            " Treat a correction or a new question as a new turn even if it is short."
+                            f" The interrupted reply's unspoken text was {json.dumps(parts)}.")
+        if continuation:
+            controls["[continue]"] = "continue"
+            instruction += (" If the caller is asking to continue the earlier saved reply, return only [continue]."
+                            f" Its remaining text was {json.dumps(continuation.text)}.")
+        messages[0]["content"] += instruction + " Otherwise give a normal, emotion-tagged spoken reply."
+
+        thinker = Thinker(self.http, self.settings)
+        try:
+            async with aclosing(thinker.stream(messages)) as stream:
+                prefix = ""
+                async with asyncio.timeout(DECISION_TIMEOUT):
+                    async for delta in stream:
+                        prefix += delta
+                        if prefix.strip() and not any(tag.startswith(prefix.strip()) for tag in controls):
+                            break
+                if not prefix.strip():
+                    raise RuntimeError("Thinker returned no interruption decision")
+                decision = controls.get(prefix.strip(), "new")
+                async with self.transitions:
+                    if self.decision is not asyncio.current_task() or self.closed:
+                        return
+                    if decision == "resume":
+                        await self._resume(interruption, started)
+                        return
+                    if interruption:
+                        await self._commit(interruption, started)
+                    if decision == "continue":
+                        self.continuation = None
+                        self._start_reply(pcm, continuation.text, turn_end_wall=started)
+                        return
+                    # The existing decision request becomes the new reply. Run in this task
+                    # so cancellation still closes its stream and all TTS work.
+                    self.decision = None
+                    reply = self._new_reply(pcm, turn_end_wall=started)
+                    reply.task = asyncio.current_task()
+
+                async def answer():
+                    if prefix:
+                        yield prefix
+                    async for delta in stream:
+                        yield delta
+
+                await self._run_reply(reply, source=answer(), thinker=thinker)
+        except Exception as exc:
+            log.warning("Interruption decision failed: %s", exc)
+            async with self.transitions:
+                if self.decision is asyncio.current_task() and not self.closed:
+                    if interruption:
+                        await self._commit(interruption, started, reason="decision_error")
+                    self._start_reply(pcm, turn_end_wall=started)
+        finally:
+            if self.decision is asyncio.current_task():
+                self.decision = None
+
+    async def _resume(self, interruption: Interruption, started: float) -> None:
+        position = self.played_ms
+        restart_sentence = time.monotonic() - interruption.started >= RESTART_SENTENCE_AFTER
+        if interruption.position.done():
+            for spoken in interruption.reply.spoken:
+                if spoken.start_ms < position and (spoken.end_ms is None or position < spoken.end_ms):
+                    position = spoken.resume_ms(position, restart_sentence)
+                    break
+        self.played_ms = position
+        self.interruption = None
+        now = time.monotonic()
+        await self.output.event({"type": "resume", "id": interruption.id, "reply": interruption.reply.number,
+                                 "samples": playback_samples(position) if interruption.position.done() else None,
+                                 "paused_ms": round(1000 * (now - interruption.started)),
+                                 "decision_ms": round(1000 * (now - started))})
+        await self._update_playing()
+
+    async def _commit(self, interruption: Interruption, started: float, reason: str = "new_turn") -> None:
+        reply = interruption.reply
+        await self._stop_reply()
+        reply.turn.assistant = self._heard(reply)
+        remaining = self._unspoken(reply)
+        if remaining:
+            self.continuation = Continuation(remaining, time.monotonic() + CONTINUATION_TTL)
         self.last_reply = None
-        await self.output.event({"type": "barge_in", "reply": reply.number if reply else None, "heard": heard})
+        self.interruption = None
+        self.sent_ms = self.played_ms
+        await self.output.event({"type": "flush", "samples": playback_samples(self.played_ms)})
+        await self._update_playing()
+        now = time.monotonic()
+        await self.output.event({"type": "barge_in", "id": interruption.id, "reply": reply.number,
+                                 "heard": reply.turn.assistant, "reason": reason,
+                                 "paused_ms": round(1000 * (now - interruption.started)),
+                                 "decision_ms": round(1000 * (now - started))})
 
     # -------------------------------------------------------------------- reply
 
-    async def _start_reply(self, user_pcm: bytes) -> None:
-        if self.reply is not None:  # a reply that is still generating is replaced
-            await self._barge_in()
-        messages = self._messages(user_pcm)
+    def _new_reply(self, pcm: bytes, turn_end_wall: float) -> Reply:
         self.replies += 1
-        turn = Turn(user_pcm)
+        turn = Turn(pcm)
         self.history.append(turn)
-        reply = Reply(self.replies, turn, time.monotonic())
-        reply.metrics.update(reply=reply.number, caller_audio_s=round(len(user_pcm) / 2 / CALLER_RATE, 2))
+        reply = Reply(self.replies, turn, turn_end_wall, heard_ms=self.played_ms)
+        reply.metrics.update(reply=reply.number, caller_audio_s=round(len(pcm) / 2 / CALLER_RATE, 2))
         self.reply = self.last_reply = reply
-        reply.task = asyncio.create_task(self._run_reply(reply, messages), name=f"reply-{reply.number}")
+        return reply
+
+    def _start_reply(
+        self, pcm: bytes, saved_text: str | None = None, *, turn_end_wall: float | None = None,
+    ) -> None:
+        messages = self._messages(pcm)
+        reply = self._new_reply(pcm, turn_end_wall if turn_end_wall is not None else time.monotonic())
+
+        async def saved():
+            yield saved_text
+
+        reply.task = asyncio.create_task(
+            self._run_reply(reply, messages, source=saved() if saved_text else None), name=f"reply-{reply.number}"
+        )
 
     async def _stop_reply(self) -> None:
         reply, self.reply = self.reply, None
@@ -225,9 +435,9 @@ class Session:
     async def _live_reply(self, reply, deltas, ws):
         cleaner = LiveText()
         display = SegmentBuilder()
-        body = []
         configured = False
-        start_ms = self.sent_ms
+        spoken = Spoken(Segment(0, DEFAULT_EMOTION, ""), self.sent_ms, live=True)
+        reply.spoken.append(spoken)
 
         async def forward(delta, final=False):
             nonlocal configured
@@ -238,8 +448,9 @@ class Session:
                                         "instructions": EMOTIONS.get(cleaner.emotion),
                                         "chunk_size": self.settings.tts_chunk_size})
                     configured = True
+                spoken.segment.emotion = cleaner.emotion or DEFAULT_EMOTION
+                spoken.segment.text += text
                 await ws.send_json({"type": "text", "text": text})
-                body.append(text)
             segments = display.feed(delta)
             if final:
                 segments.extend(display.finish())
@@ -255,22 +466,29 @@ class Session:
             if not configured:
                 await ws.send_json({"voice": self.settings.tts_voice, "language": self.settings.tts_language})
             await ws.send_json({"type": "end"})
-            reply.metrics["finish_reason"] = self.thinker.finish_reason
-            if self.thinker.usage:
-                reply.metrics["usage"] = self.thinker.usage
 
         async def receive():
             while True:
                 msg = await ws.receive(timeout=120)
                 if msg.type == aiohttp.WSMsgType.BINARY:
-                    self._mark(reply, "first_audio_ms")
-                    await self.output.audio(msg.data)
-                    self.sent_ms += len(msg.data) * 500 / AGENT_RATE
-                    await self._update_playing()
+                    await self._send_audio(reply, spoken, msg.data)
                 elif msg.type == aiohttp.WSMsgType.TEXT:
                     event = json.loads(msg.data)
                     if event.get("type") == "done":
+                        spoken.complete = spoken.end_ms is not None
+                        await self._publish_transcript(reply)
                         return
+                    if event.get("type") == "mark":
+                        chars = event.get("text_chars")
+                        samples = event.get("audio_samples")
+                        if (type(chars) is int and 0 <= chars <= len(spoken.segment.text)
+                                and type(samples) is int and samples >= 0):
+                            mark = (spoken.start_ms + samples * 1000 / AGENT_RATE, chars)
+                            if not spoken.marks or (mark[0] >= spoken.marks[-1][0]
+                                                    and mark[1] >= spoken.marks[-1][1]):
+                                spoken.marks.append(mark)
+                                await self._publish_transcript(reply)
+                        continue
                     raise RuntimeError(event.get("message", "Unexpected TTS response"))
                 else:
                     raise RuntimeError("Live TTS disconnected before completion")
@@ -281,13 +499,19 @@ class Session:
                 group.create_task(send())
                 group.create_task(receive())
         finally:
-            reply.metrics["agent_audio_s"] = round((self.sent_ms - start_ms) / 1000, 2)
-        if body and self.sent_ms > start_ms:
-            segment = Segment(0, cleaner.emotion or DEFAULT_EMOTION, "".join(body).strip())
-            reply.spoken.append(Spoken(segment, start_ms, self.sent_ms))
-            reply.turn.assistant = segment.history_text()
+            reply.metrics["agent_audio_s"] = round((self.sent_ms - spoken.start_ms) / 1000, 2)
 
-    async def _run_reply(self, reply: Reply, messages: list[dict]) -> None:
+    async def _send_audio(self, reply: Reply, spoken: Spoken, pcm: bytes) -> None:
+        self._mark(reply, "first_audio_ms")
+        self.sent_ms += len(pcm) * 500 / AGENT_RATE
+        spoken.end_ms = self.sent_ms
+        await self.output.audio(pcm)
+        await self._update_playing()
+
+    async def _run_reply(
+        self, reply: Reply, messages: list[dict] | None = None, *,
+        source: AsyncIterator[str] | None = None, thinker: Thinker | None = None,
+    ) -> None:
         await self.output.event({"type": "reply_start", "reply": reply.number,
                                  "caller_audio_s": reply.metrics["caller_audio_s"]})
         segments: asyncio.Queue[Segment | None] = asyncio.Queue()
@@ -296,11 +520,19 @@ class Session:
         text_ready = asyncio.Event()
 
         async def produce():
-            async with aclosing(self.thinker.stream(messages)) as stream:
+            request = thinker if source is not None else self.thinker
+            deltas = source if source is not None else request.stream(messages)
+            async with aclosing(deltas) as stream:
                 async for delta in stream:
                     self._mark(reply, "first_text_ms")
+                    reply.raw_text.append(delta)
                     await text_queue.put(delta)
                     text_ready.set()
+            reply.text_complete = True
+            if request is not None:
+                reply.metrics["finish_reason"] = request.finish_reason
+                if request.usage:
+                    reply.metrics["usage"] = request.usage
             await text_queue.put(None)
             text_ready.set()
 
@@ -316,9 +548,6 @@ class Session:
                         segments.put_nowait(segment)
                 for segment in builder.finish():
                     segments.put_nowait(segment)
-                reply.metrics["finish_reason"] = self.thinker.finish_reason
-                if self.thinker.usage:
-                    reply.metrics["usage"] = self.thinker.usage
             finally:
                 segments.put_nowait(None)
 
@@ -330,12 +559,9 @@ class Session:
                 await self.output.event({"type": "segment", "reply": reply.number, "index": segment.index,
                                          "emotion": segment.emotion, "text": segment.text})
                 async for pcm in self.speech.stream(segment.text, segment.instructions):
-                    self._mark(reply, "first_audio_ms")
-                    await self.output.audio(pcm)
-                    self.sent_ms += 1000 * len(pcm) / 2 / AGENT_RATE
-                    await self._update_playing()
-                spoken.end_ms = self.sent_ms
-                reply.turn.assistant = " ".join(s.segment.history_text() for s in reply.spoken)
+                    await self._send_audio(reply, spoken, pcm)
+                spoken.complete = spoken.end_ms is not None
+                await self._publish_transcript(reply)
 
         async def synthesize():
             if self.settings.tts_live:
@@ -369,10 +595,9 @@ class Session:
             log.error("reply %s failed: %s", reply.number, message)
             await self.output.event({"type": "error", "where": "reply", "reply": reply.number, "message": message})
         finally:
-            reply.generating = False
             reply.metrics["total_ms"] = round(1000 * (time.monotonic() - reply.turn_end_wall))
             reply.metrics.setdefault("agent_audio_s", round(
-                sum((s.end_ms or self.sent_ms) - s.start_ms for s in reply.spoken) / 1000, 2
+                sum((s.end_ms if s.end_ms is not None else s.start_ms) - s.start_ms for s in reply.spoken) / 1000, 2
             ))
             if self.reply is reply:
                 self.reply = None
@@ -382,6 +607,8 @@ class Session:
 
     def _messages(self, user_pcm: bytes) -> list[dict]:
         """System prompt, the recent history that fits the budget, then the new turn."""
+        if self.last_reply is not None:
+            self.last_reply.turn.assistant = self._heard(self.last_reply)
         budget_s = self.settings.max_history_audio_s
         kept: list[Turn] = []
         for turn in reversed(self.history[-self.settings.max_history_turns :]):
@@ -398,23 +625,46 @@ class Session:
         messages.append(_audio_message(user_pcm))
         return messages
 
-    def _heard(self, reply: Reply) -> str:
-        """The tagged text of ``reply`` that was played, cutting a half-played segment by its words."""
-        parts: list[str] = []
+    async def _publish_transcript(self, reply: Reply) -> None:
+        if reply is not self.last_reply:
+            return
+        parts = []
         for spoken in reply.spoken:
-            end = spoken.end_ms if spoken.end_ms is not None else self.sent_ms
-            if end <= self.played_ms:
-                parts.append(spoken.segment.history_text())
-            elif spoken.start_ms < self.played_ms and end > spoken.start_ms:
-                words = spoken.segment.text.split()
-                share = (self.played_ms - spoken.start_ms) / (end - spoken.start_ms)
-                n = int(len(words) * share)
-                if n:
-                    parts.append(spoken.segment.history_text(" ".join(words[:n]) + "..."))
+            cut = spoken.cut(reply.heard_ms, estimate=True)
+            if cut:
+                parts.append(" ".join(spoken.segment.text[:cut].split()))
+            if not spoken.complete or cut < len(spoken.segment.text.rstrip()):
                 break
-            else:
+        text = " ".join(parts)
+        # Rewind plays some words again. Keep already displayed text in place.
+        if len(text) > len(reply.transcript):
+            reply.transcript = text
+            await self.output.event({"type": "transcript", "reply": reply.number,
+                                     "emotion": reply.spoken[0].segment.emotion, "text": text})
+
+    def _heard(self, reply: Reply) -> str:
+        parts = []
+        for spoken in reply.spoken:
+            cut = spoken.cut(reply.heard_ms)
+            if not cut:
                 break
+            text = " ".join(spoken.segment.text[:cut].split())
+            if cut < len(spoken.segment.text.rstrip()) or not spoken.complete:
+                parts.append(spoken.segment.history_text(text + "..."))
+                break
+            parts.append(spoken.segment.history_text(text))
         return " ".join(parts)
+
+    def _unspoken(self, reply: Reply) -> str:
+        cleaner = LiveText()
+        text = cleaner.feed("".join(reply.raw_text), final=reply.text_complete)
+        heard_words = sum(len(spoken.segment.text[:spoken.cut(reply.heard_ms)].split())
+                          for spoken in reply.spoken)
+        words = text.split()
+        if not reply.text_complete and text and not text[-1].isspace() and text[-1] not in ".!?…":
+            words = words[:-1]  # the last streamed word might be incomplete
+        rest = " ".join(words[heard_words:])
+        return f"[{cleaner.emotion or DEFAULT_EMOTION}] {rest}" if rest else ""
 
 
 def _audio_message(pcm: bytes) -> dict:
