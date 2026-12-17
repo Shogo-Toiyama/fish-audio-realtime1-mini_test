@@ -23,7 +23,7 @@ from pathlib import Path
 import aiohttp
 from aiohttp import WSMsgType, web
 
-from .clients import SERVICE_HEALTH, wake_one, wake_up
+from .clients import SERVICE_HEALTH, stop_modal_containers, wake_one, wake_up
 from .config import Settings
 from .session import Session
 
@@ -86,6 +86,23 @@ async def wake(request: web.Request) -> web.Response:
         return web.json_response({"ok": False, "error": str(exc) or type(exc).__name__}, status=502)
 
 
+async def hangup(request: web.Request) -> web.Response:
+    """Ensure active sessions are closed, then stop running Modal containers so billing ends at once."""
+    for ws, session in list(request.app["active_sessions"]):
+        if not ws.closed:
+            await ws.close()
+        await session.close()
+    if request.app["fake"]:
+        return web.json_response({"ok": True, "fake": True, "stopped": []})
+    # Give Modal a brief moment to register closed connections before stopping containers so it does not respawn them.
+    await asyncio.sleep(0.3)
+    try:
+        stopped = await request.app["stop_containers"](request.app["settings"])
+        return web.json_response({"ok": True, "stopped": stopped})
+    except Exception as exc:  # noqa: BLE001
+        return web.json_response({"ok": False, "error": str(exc) or type(exc).__name__}, status=502)
+
+
 async def websocket(request: web.Request) -> web.WebSocketResponse:
     ws = web.WebSocketResponse(heartbeat=20, max_msg_size=1 << 22)
     await ws.prepare(request)
@@ -93,9 +110,12 @@ async def websocket(request: web.Request) -> web.WebSocketResponse:
     runs.mkdir(parents=True, exist_ok=True)
     output = WebSocketOutput(ws, runs / f"session-{time.strftime('%Y%m%d-%H%M%S')}.jsonl")
     session = Session(request.app["settings"], request.app["http"], output)
+    entry = (ws, session)
+    request.app["active_sessions"].add(entry)
     try:
         await session.start()
     except Exception as exc:  # noqa: BLE001
+        request.app["active_sessions"].discard(entry)
         await output.event({"type": "error", "where": "atd", "message": f"cannot open turn detection: {exc}"})
         await ws.close()
         output.close()
@@ -112,15 +132,23 @@ async def websocket(request: web.Request) -> web.WebSocketResponse:
             elif message.type == WSMsgType.ERROR:
                 break
     finally:
+        request.app["active_sessions"].discard(entry)
         await session.close()
         output.close()
     return ws
 
 
-def make_app(settings: Settings, fake: bool = False, runs: Path | None = None) -> web.Application:
+def make_app(
+    settings: Settings,
+    fake: bool = False,
+    runs: Path | None = None,
+    stop_containers=None,
+) -> web.Application:
     app = web.Application()
     app["settings"], app["fake"] = settings, fake
     app["runs"] = runs or Path(__file__).resolve().parent / "runs"
+    app["active_sessions"] = set()
+    app["stop_containers"] = stop_containers or stop_modal_containers
 
     async def http_session(app: web.Application):
         app["http"] = aiohttp.ClientSession()
@@ -133,6 +161,7 @@ def make_app(settings: Settings, fake: bool = False, runs: Path | None = None) -
         web.get("/api/config", config),
         web.post("/api/wake", wake),
         web.post("/api/wake/{name}", wake),
+        web.post("/api/hangup", hangup),
         web.get("/ws", websocket),
         web.static("/static", FRONTEND),
     ])

@@ -31,6 +31,8 @@ class Settings:
     max_history_turns: int = int(_env("MAX_HISTORY_TURNS", "6"))
     max_history_audio_s: float = float(_env("MAX_HISTORY_AUDIO_S", "60"))
     turn_audio_lead_ms: int = 320  # caller audio kept before the turn start reported by ATD
+    modal_app_name: str = _env("MODAL_APP_NAME", "fish-realtime1-mini-test")
+    modal_cli: str = _env("MODAL_CLI", "modal")
 
     @property
     def atd_ws_url(self) -> str:

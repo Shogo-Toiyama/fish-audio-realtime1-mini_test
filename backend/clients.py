@@ -154,3 +154,116 @@ async def wake_up(http: aiohttp.ClientSession, settings: Settings) -> dict[str, 
     names = list(SERVICE_HEALTH)
     seconds = await asyncio.gather(*(wake_one(http, settings, n) for n in names))
     return dict(zip(names, seconds))
+
+
+def _row_field(row: dict, *keys: str) -> str:
+    norm = {str(k).lower().replace(" ", "_"): v for k, v in row.items()}
+    for key in keys:
+        val = norm.get(key)
+        if val:
+            return str(val)
+    return ""
+
+
+async def _run_cli(cmd: list[str], timeout: float = 30.0) -> tuple[int, str, str]:
+    import asyncio
+
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        raise ServiceError(f"command timed out: {' '.join(cmd)}")
+    return proc.returncode or 0, stdout.decode(errors="replace"), stderr.decode(errors="replace")
+
+
+def _parse_json_array(text: str) -> list:
+    decoder = json.JSONDecoder()
+    for idx, ch in enumerate(text):
+        if ch != "[":
+            continue
+        try:
+            data, _ = decoder.raw_decode(text[idx:])
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, list):
+            return data
+    raise ServiceError(f"unexpected output from modal CLI: {text.strip()[:300]}")
+
+
+async def stop_modal_containers(
+    settings: Settings,
+    run_cmd=_run_cli,
+) -> list[str]:
+    """Stop every running Modal container belonging to ``settings.modal_app_name``."""
+    import asyncio
+    import shutil
+    import sys
+    from pathlib import Path
+
+    sibling = Path(sys.executable).resolve().parent / settings.modal_cli
+    modal_bin = (
+        shutil.which(settings.modal_cli)
+        or (str(sibling) if sibling.is_file() else None)
+        or (settings.modal_cli if "/" in settings.modal_cli else None)
+    )
+    if not modal_bin:
+        raise ServiceError(f"Modal CLI '{settings.modal_cli}' not found in PATH")
+
+    app_ids: set[str] = set()
+    rc, out, _ = await run_cmd([modal_bin, "app", "list", "--json"])
+    if rc == 0 and "[" in out:
+        try:
+            for app in _parse_json_array(out):
+                if isinstance(app, dict) and _row_field(app, "name", "app_name", "description") == settings.modal_app_name:
+                    app_id = _row_field(app, "app_id", "id")
+                    if app_id:
+                        app_ids.add(app_id)
+        except (ServiceError, json.JSONDecodeError):
+            pass
+
+    list_cmd = [modal_bin, "container", "list", "--json"]
+    if len(app_ids) == 1:
+        list_cmd.extend(["--app-id", next(iter(app_ids))])
+    rc, out, err = await run_cmd(list_cmd)
+    if rc != 0:
+        raise ServiceError(f"modal container list failed: {(err or out).strip()[:300]}")
+
+    containers = _parse_json_array(out) if out.strip() else []
+
+    container_ids: list[str] = []
+    seen: set[str] = set()
+    for row in containers:
+        if not isinstance(row, dict):
+            continue
+        cid = _row_field(row, "container_id", "id")
+        if not cid or cid in seen:
+            continue
+        row_app_id = _row_field(row, "app_id")
+        row_app_name = _row_field(row, "app_name", "name")
+        if app_ids:
+            if row_app_id and row_app_id not in app_ids:
+                continue
+        elif row_app_name != settings.modal_app_name:
+            continue
+        seen.add(cid)
+        container_ids.append(cid)
+
+    if not container_ids:
+        return []
+
+    async def _stop_one(cid: str) -> None:
+        stop_rc, stop_out, stop_err = await run_cmd([modal_bin, "container", "stop", "-y", cid])
+        if stop_rc != 0:
+            msg = (stop_err or stop_out).strip()
+            if "already stopped" in msg.lower():
+                return
+            raise ServiceError(f"modal container stop {cid} failed: {msg[:300]}")
+
+    await asyncio.gather(*(_stop_one(cid) for cid in container_ids))
+    return container_ids

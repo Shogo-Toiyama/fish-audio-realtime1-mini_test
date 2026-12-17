@@ -2,7 +2,7 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const call = { ws: null, micCtx: null, playerCtx: null, stream: null, capture: null, player: null, ready: false };
+const call = { ws: null, micCtx: null, playerCtx: null, stream: null, capture: null, player: null, ready: false, wakeAbort: null, hangingUp: false };
 const replies = new Map(); // reply number -> { el, segments: [] }
 let youTurn = null;
 
@@ -38,26 +38,33 @@ async function loadConfig() {
   $("mode").className = `badge ${config.fake ? "fake" : "real"}`;
   $("costNote").textContent = config.fake
     ? "Local fakes: tones instead of speech, loudness instead of turn detection."
-    : "Start call wakes the Modal services. They bill while running and stop ~5 min after the last use.";
+    : "Start call wakes the Modal services. Hang up stops their containers immediately.";
   return config;
 }
 
 // Each service is woken and shown on its own, so a slow cold start (Thinker, or a snapshot build) does not hide the others.
 function wake() {
-  for (const name of ["atd", "thinker", "tts"]) wakeOne(name);
+  if (call.wakeAbort) call.wakeAbort.abort();
+  call.wakeAbort = new AbortController();
+  const { signal } = call.wakeAbort;
+  for (const name of ["atd", "thinker", "tts"]) wakeOne(name, signal);
 }
 
-async function wakeOne(name) {
+async function wakeOne(name, signal) {
   const t0 = performance.now();
   const timer = setInterval(() => {
     service(name, "wait", `starting… ${Math.round((performance.now() - t0) / 1000)} s`);
   }, 1000);
   service(name, "wait", "starting… 0 s");
   try {
-    const result = await (await fetch(`/api/wake/${name}`, { method: "POST" })).json();
+    const result = await (await fetch(`/api/wake/${name}`, { method: "POST", signal })).json();
     if (!result.ok) throw new Error(result.error);
     service(name, "ok", `ready (answered after ${result.seconds[name]} s)`);
   } catch (err) {
+    if (err.name === "AbortError") {
+      service(name, "", "–");
+      return;
+    }
     service(name, "bad", "not reachable");
     logLine(`${name} wake failed: ${err.message}`, "error");
   } finally {
@@ -228,16 +235,34 @@ async function connect() {
 }
 
 async function hangup() {
+  if (call.hangingUp) return;
+  call.hangingUp = true;
+  $("hangup").disabled = true;
   call.ready = false;
+  if (call.wakeAbort) { call.wakeAbort.abort(); call.wakeAbort = null; }
   if (call.ws) { const ws = call.ws; call.ws = null; ws.onclose = null; ws.close(); }
   if (call.stream) call.stream.getTracks().forEach((t) => t.stop());
   for (const ctx of [call.micCtx, call.playerCtx]) if (ctx) await ctx.close().catch(() => {});
   Object.assign(call, { micCtx: null, playerCtx: null, stream: null, capture: null, player: null });
   level($("micLevel"), 0);
   level($("agentLevel"), 0);
-  setState("idle");
-  $("connect").disabled = false;
-  $("hangup").disabled = true;
+  setState("stopping containers…");
+  try {
+    const res = await (await fetch("/api/hangup", { method: "POST" })).json();
+    if (!res.ok) throw new Error(res.error || "failed to stop containers");
+    if (!res.fake) {
+      for (const name of ["atd", "thinker", "tts"]) service(name, "", "–");
+      const count = Array.isArray(res.stopped) ? res.stopped.length : 0;
+      logLine(`stopped ${count} Modal container(s)`);
+    }
+  } catch (err) {
+    logLine(`hangup container stop failed: ${err.message}`, "error");
+  } finally {
+    call.hangingUp = false;
+    setState("idle");
+    $("connect").disabled = false;
+    $("hangup").disabled = true;
+  }
 }
 
 $("connect").onclick = connect;

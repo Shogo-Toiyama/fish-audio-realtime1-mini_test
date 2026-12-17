@@ -12,6 +12,7 @@ import aiohttp
 import numpy as np
 from aiohttp import web
 
+from backend.clients import stop_modal_containers
 from backend.config import Settings
 from backend.fakes import FakeState, start_fakes
 from backend.server import make_app
@@ -106,7 +107,7 @@ def test_one_turn(tmp_path):
         metrics = await b.wait_for("metrics", reply=1)
         assert metrics["first_audio_ms"] >= metrics["first_segment_ms"] >= metrics["first_text_ms"] >= 0
         segments = b.of("segment", reply=1)
-        assert [s["emotion"] for s in segments] == ["happy", "neutral"]
+        assert [s["emotion"] for s in segments] == ["happy", "happy"]
         assert segments[0]["text"] == "Hi there, it's great to hear from you!"
         assert len(b.audio) > 0 and len(b.audio) % 2 == 0
         assert not b.of("error")
@@ -118,7 +119,8 @@ def test_one_turn(tmp_path):
     assert roles == ["system", "user"]
     seconds = wav_seconds(request["messages"][1]["content"][0]["input_audio"]["data"])
     assert 1.2 <= seconds <= 2.4  # the turn plus its lead, not the silence before it
-    assert [r["instructions"] is None for r in state.tts_requests] == [False, True]  # happy, neutral
+    first, second = state.tts_requests
+    assert first["instructions"] and first["instructions"] == second["instructions"]
     assert all(r["voice"] == "Ryan" and r["max_new_tokens"] > 0 for r in state.tts_requests)
     assert True in state.playing_messages and state.playing_messages[-1] is False
 
@@ -129,12 +131,12 @@ def test_history_goes_to_the_next_turn(tmp_path):
         await b.wait_for("metrics", reply=1)
         await b.say(speech(1.0) + silence(1.0))
         await b.wait_for("metrics", reply=2)
-        assert [s["emotion"] for s in b.of("segment", reply=2)][:2] == ["empathetic", "calm"]
+        assert [s["emotion"] for s in b.of("segment", reply=2)] == ["empathetic", "empathetic"]
 
     state = asyncio.run(call(scenario, tmp_path))
     second = state.thinker_requests[1]["messages"]
     assert [m["role"] for m in second] == ["system", "user", "assistant", "user"]
-    assert second[2]["content"] == "[happy] Hi there, it's great to hear from you! [neutral] What can I do for you today?"
+    assert second[2]["content"] == "[happy] Hi there, it's great to hear from you! What can I do for you today?"
 
 
 def test_barge_in_keeps_only_what_was_heard(tmp_path):
@@ -168,6 +170,102 @@ def test_reply_error_is_reported(tmp_path):
         await b.wait_for("metrics", reply=1)  # the reply is closed, the call goes on
 
     asyncio.run(call(scenario, tmp_path, FakeState(thinker_error="prompt exceeds the Fish Thinker context budget")))
+
+
+def test_stop_modal_containers_filters_by_app(monkeypatch):
+    monkeypatch.setattr("shutil.which", lambda name: "/usr/local/bin/modal" if name == "modal" else None)
+    commands: list[list[str]] = []
+
+    async def fake_run(cmd: list[str], timeout: float = 30.0):
+        commands.append(cmd)
+        warning = "╭─ Modal Warning ─╮\n│ [permissions] │\n╰─────────────────╯\n"
+        if cmd[1:3] == ["app", "list"]:
+            return 0, warning + json.dumps([
+                {"app_id": "ap-target", "description": "fish-realtime1-mini-test"},
+                {"app_id": "ap-other", "description": "other-app"},
+            ]), ""
+        if cmd[1:3] == ["container", "list"]:
+            return 0, warning + json.dumps([
+                {"Container ID": "ta-1", "App ID": "ap-target"},
+                {"container_id": "ta-2", "app_id": "ap-target"},
+                {"container_id": "ta-other", "app_id": "ap-other"},
+            ]), ""
+        if cmd[1:3] == ["container", "stop"]:
+            if cmd[-1] == "ta-2":
+                return 1, "", "Container 'ta-2' is already stopped."
+            return 0, "", ""
+        raise AssertionError(f"unexpected command: {cmd}")
+
+    stopped = asyncio.run(stop_modal_containers(Settings(), run_cmd=fake_run))
+    assert stopped == ["ta-1", "ta-2"]
+    assert any(cmd == ["/usr/local/bin/modal", "container", "stop", "-y", "ta-1"] for cmd in commands)
+    assert any(cmd == ["/usr/local/bin/modal", "container", "stop", "-y", "ta-2"] for cmd in commands)
+    assert not any("ta-other" in cmd for cmd in commands)
+
+
+def test_api_hangup_closes_session_before_stopping_containers(tmp_path):
+    async def scenario() -> None:
+        runners, urls = await start_fakes(FakeState(), ports=(0, 0, 0))
+        settings = Settings()
+        settings.atd_url, settings.thinker_url, settings.tts_url = urls["atd"], urls["thinker"], urls["tts"]
+        calls: list[dict] = []
+
+        async def fake_stop(s: Settings) -> list[str]:
+            calls.append({"active": len(app["active_sessions"]), "app_name": s.modal_app_name})
+            return ["ta-a", "ta-b"]
+
+        app = make_app(settings, fake=False, runs=tmp_path, stop_containers=fake_stop)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        try:
+            async with aiohttp.ClientSession() as http:
+                async with http.ws_connect(f"http://127.0.0.1:{port}/ws") as ws:
+                    browser = Browser(ws)
+                    await browser.wait_for("ready")
+                    async with http.post(f"http://127.0.0.1:{port}/api/hangup") as resp:
+                        data = await resp.json()
+                    assert resp.status == 200
+                    assert data == {"ok": True, "stopped": ["ta-a", "ta-b"]}
+                    assert calls == [{"active": 0, "app_name": "fish-realtime1-mini-test"}]
+                    browser.reader.cancel()
+        finally:
+            await runner.cleanup()
+            for r in runners:
+                await r.cleanup()
+
+    asyncio.run(scenario())
+
+
+def test_api_hangup_skips_modal_in_fake_mode(tmp_path):
+    async def scenario() -> None:
+        called = False
+
+        async def fake_stop(_s: Settings) -> list[str]:
+            nonlocal called
+            called = True
+            return ["ta-should-not-run"]
+
+        app = make_app(Settings(), fake=True, runs=tmp_path, stop_containers=fake_stop)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        try:
+            async with aiohttp.ClientSession() as http:
+                async with http.post(f"http://127.0.0.1:{port}/api/hangup") as resp:
+                    data = await resp.json()
+                assert resp.status == 200
+                assert data == {"ok": True, "fake": True, "stopped": []}
+                assert not called
+        finally:
+            await runner.cleanup()
+
+    asyncio.run(scenario())
+
 
 def test_live_tts_receives_text_before_sentence_end(tmp_path, monkeypatch):
     from backend import fakes
