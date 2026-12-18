@@ -26,9 +26,11 @@ from dataclasses import dataclass, field
 import numpy as np
 from aiohttp import WSMsgType, web
 
+from .prompts import THINK_ROUTING_RULE
+
 CHUNK_MS = 320
 CHUNK_SAMPLES = 16000 * CHUNK_MS // 1000
-THINKER_FIELDS = {"model", "messages", "stream", "max_tokens", "temperature"}
+THINKER_FIELDS = {"model", "messages", "stream", "max_tokens", "temperature", "enable_thinking", "tools"}
 TTS_FIELDS = {"model", "input", "voice", "language", "instructions", "response_format", "stream", "chunk_size",
               "temperature", "top_k", "top_p", "repetition_penalty", "max_new_tokens"}
 SPEAKERS = {"serena", "vivian", "uncle_fu", "ryan", "aiden", "ono_anna", "sohee", "eric", "dylan"}
@@ -47,8 +49,19 @@ EMOTION_PITCH = {"happy": 330.0, "excited": 392.0, "sad": 196.0, "empathetic": 2
 class FakeState:
     thinker_requests: list[dict] = field(default_factory=list)
     tts_requests: list[dict] = field(default_factory=list)
+    stt_requests: list[dict] = field(default_factory=list)
     decision_replies: deque[str] = field(default_factory=deque)
     decision_delay_s: float = 0.0
+    routing_replies: deque[str] = field(default_factory=deque)
+    thinking_reply: str = "[calm] Here is the result of the reasoning."
+    thinking_delay_s: float = 0.7
+    thinking_stream_error: str | None = None
+    tool_call_xml: str | None = None
+    tool_answer: str = "[neutral] I found the answer."
+    tool_after_thinking: bool = False
+    tool_call_requires: str | None = None  # emit the tool call only when this text is in the system prompt
+    replies: deque[str] = field(default_factory=deque)  # overrides for ordinary replies, in order
+    thinking_cancelled: int = 0
     atd_sessions: int = 0
     playing_messages: list[bool] = field(default_factory=list)
     thinker_delay_s: float = 0.02  # between deltas
@@ -89,6 +102,8 @@ async def atd_session(request: web.Request) -> web.StreamResponse:
             speaking = rms > state.speech_threshold
             events: list[dict] = []
             if speaking:
+                if is_open and quiet:
+                    events.append({"type": "resumed", "how": "model"})  # speech again after "eager"
                 quiet = 0
                 if not is_open:
                     is_open, speech_start = True, k * CHUNK_MS
@@ -138,7 +153,7 @@ def _validate_thinker(body: dict) -> None:
     if not any(m.get("role") == "user" for m in messages) or any(m.get("role") == "system" for m in messages[1:]):
         raise ValueError("expected a user query and at most one leading system message")
     for m in messages:
-        if m.get("role") not in ("system", "user", "assistant"):
+        if m.get("role") not in ("system", "user", "assistant", "tool"):
             raise ValueError(f"bad role {m.get('role')!r}")
         content = m.get("content")
         if isinstance(content, str):
@@ -156,6 +171,8 @@ def _validate_thinker(body: dict) -> None:
                 _check_wav(part["input_audio"]["data"])
             elif part.get("type") != "text":
                 raise ValueError(f"bad content part {part.get('type')!r}")
+    if body.get("enable_thinking") is not None and type(body["enable_thinking"]) is not bool:
+        raise ValueError("enable_thinking must be a boolean")
     if not 0 < int(body.get("max_tokens", 512)) <= 2048:
         raise ValueError("max_tokens must be in 1..2048")
 
@@ -181,7 +198,10 @@ async def chat_completions(request: web.Request) -> web.StreamResponse:
     text = REPLIES[(turn - 1) % len(REPLIES)]
     system = body["messages"][0].get("content")
     decision = isinstance(system, str) and "Interruption decision." in system
-    if decision:
+    thinking = body.get("enable_thinking") is True
+    if thinking:
+        text = state.thinking_reply
+    elif decision:
         if state.decision_replies:
             text = state.decision_replies.popleft()
         elif "[resume]" in system:
@@ -191,23 +211,48 @@ async def chat_completions(request: web.Request) -> web.StreamResponse:
                 pcm = np.frombuffer(wav.readframes(wav.getnframes()), dtype="<i2")
             if np.count_nonzero(np.abs(pcm.astype(np.int32)) > 1600) < 0.5 * 16000:
                 text = "[resume]"
+    elif body.get("enable_thinking") is False and isinstance(system, str) and THINK_ROUTING_RULE in system:
+        if state.routing_replies:
+            text = state.routing_replies.popleft()
+        elif turn == 2:
+            text = "[think] Let me work through that."
+    elif state.replies and body["messages"][-1]["role"] != "tool":
+        text = state.replies.popleft()
+    tool_call = (state.tool_call_xml if body.get("tools") and not decision
+                 and thinking == state.tool_after_thinking
+                 and (state.tool_call_requires is None or state.tool_call_requires in (system or "")) else None)
+    if tool_call:
+        text = "[calm] Let me check."
+    if body["messages"][-1]["role"] == "tool":
+        text = state.tool_answer
+    finish_reason = "length" if thinking and not text else "stop"
     if not body.get("stream"):
         return web.json_response({"choices": [{"index": 0, "message": {"role": "assistant", "content": text},
-                                               "finish_reason": "stop"}]})
+                                               "finish_reason": finish_reason}]})
     response = web.StreamResponse(headers={"Content-Type": "text/event-stream"})
     await response.prepare(request)
     try:
-        if decision and state.decision_delay_s:
+        if thinking:
+            delta = {"choices": [{"index": 0, "delta": {"reasoning_content": "Private fake scratchpad."}}]}
+            await response.write(f"data: {json.dumps(delta)}\n\n".encode())
+            await asyncio.sleep(state.thinking_delay_s)
+        elif decision and state.decision_delay_s:
             await asyncio.sleep(state.decision_delay_s)
         for i in range(0, len(text), 3):
             delta = {"choices": [{"index": 0, "delta": {"content": text[i : i + 3]}, "finish_reason": None}]}
             await response.write(f"data: {json.dumps(delta)}\n\n".encode())
             await asyncio.sleep(state.thinker_delay_s)
-        final = {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+        if thinking and state.thinking_stream_error:
+            error = {"error": {"message": state.thinking_stream_error}}
+            await response.write(f"data: {json.dumps(error)}\n\ndata: [DONE]\n\n".encode())
+            return response
+        final_delta = {"fish_tool_call": tool_call} if tool_call else {}
+        final = {"choices": [{"index": 0, "delta": final_delta, "finish_reason": finish_reason}],
                  "usage": {"prompt_tokens": 100, "completion_tokens": len(text) // 4, "total_tokens": 0}}
         await response.write(f"data: {json.dumps(final)}\n\ndata: [DONE]\n\n".encode())
     except (ConnectionResetError, asyncio.CancelledError):
-        pass  # the client closed the stream: a real server aborts the generation here
+        if thinking:
+            state.thinking_cancelled += 1
     return response
 
 
@@ -247,6 +292,16 @@ async def speech(request: web.Request) -> web.StreamResponse:
     except (ConnectionResetError, asyncio.CancelledError):
         pass
     return response
+
+
+async def transcribe(request: web.Request) -> web.Response:
+    """Whisper stand-in: the text says how long the caller spoke."""
+    state: FakeState = request.app["state"]
+    body = await request.json()
+    state.stt_requests.append(body)
+    seconds = len(base64.b64decode(body["audio"])) / 2 / 16000
+    return web.json_response({"text": f"I spoke for {seconds:.2f} seconds.", "audio_s": round(seconds, 2),
+                              "wait_ms": 0, "ms": 5})
 
 
 FAKE_WORD_SAMPLES = 4800  # 200 ms per word
@@ -302,7 +357,8 @@ def tts_app(state: FakeState) -> web.Application:
     app = web.Application()
     app["state"] = state
     app.add_routes([web.post("/v1/audio/speech", speech),
-                    web.get("/v1/audio/speech/stream", live_speech), web.get("/health", health)])
+                    web.get("/v1/audio/speech/stream", live_speech), web.get("/health", health),
+                    web.post("/v1/audio/transcriptions", transcribe)])
     return app
 
 

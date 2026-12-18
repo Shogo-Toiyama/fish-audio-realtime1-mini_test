@@ -10,7 +10,7 @@ WebSocket ``/ws`` protocol
                              {"type": "prompt", "persona": <system prompt persona>} (applies from the next reply)
   server -> browser  binary: agent audio, 24 kHz mono PCM16, to be queued for playback
                      text:   pause, resume and flush playback commands and events: tick, turn, reply_start,
-                             segment, transcript, barge_in, metrics, prompt, error, ready
+                             segment, transcript, barge_in, metrics, thinking_playback, prompt, error, ready
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ from .clients import SERVICE_HEALTH, stop_modal_containers, wake_one, wake_up
 from .config import Settings
 from .prompts import MAX_PERSONA_CHARS, OUTPUT_RULES, PRESETS
 from .session import Session
+from .tools import ToolRegistry
 
 log = logging.getLogger("backend.server")
 FRONTEND = Path(__file__).resolve().parent.parent / "frontend"
@@ -60,6 +61,15 @@ class WebSocketOutput:
             self.log_file.close()
 
 
+@web.middleware
+async def revalidate_frontend(request: web.Request, handler):
+    """Make the browser check the page and scripts on every load, so an edited app.js is never served stale."""
+    response = await handler(request)
+    if request.path == "/" or request.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
 async def index(_request: web.Request) -> web.FileResponse:
     return web.FileResponse(FRONTEND / "index.html")
 
@@ -80,13 +90,17 @@ async def wake(request: web.Request) -> web.Response:
 
     On Modal this starts billing."""
     name = request.match_info.get("name")
+    if name and name not in SERVICE_HEALTH:
+        return web.json_response({"ok": False, "error": f"unknown service {name}"}, status=404)
+    names = [name] if name else list(SERVICE_HEALTH)
+    ready: set[str] = request.app["ready_services"]
+    ready.difference_update(names)  # (re)starting: not confirmed until this check answers
     try:
         if name:
-            if name not in SERVICE_HEALTH:
-                return web.json_response({"ok": False, "error": f"unknown service {name}"}, status=404)
             seconds = {name: await wake_one(request.app["http"], request.app["settings"], name)}
         else:
             seconds = await wake_up(request.app["http"], request.app["settings"])
+        ready.update(seconds)
         return web.json_response({"ok": True, "seconds": {k: round(v, 1) for k, v in seconds.items()}})
     except Exception as exc:  # noqa: BLE001
         return web.json_response({"ok": False, "error": str(exc) or type(exc).__name__}, status=502)
@@ -100,6 +114,13 @@ async def hangup(request: web.Request) -> web.Response:
         await session.close()
     if request.app["fake"]:
         return web.json_response({"ok": True, "fake": True, "stopped": []})
+    # A container that has not answered its start-up check may still be creating its memory snapshot;
+    # stopping it then throws the snapshot away. The Modal CLI cannot tell which service a container
+    # belongs to, so stop nothing unless every service has answered; Modal stops the rest after
+    # scaledown_window (5 min).
+    waiting = sorted(set(SERVICE_HEALTH) - request.app["ready_services"])
+    if waiting:
+        return web.json_response({"ok": True, "stopped": [], "skipped": True, "not_ready": waiting})
     # Give Modal a brief moment to register closed connections before stopping containers so it does not respawn them.
     await asyncio.sleep(0.3)
     try:
@@ -115,7 +136,9 @@ async def websocket(request: web.Request) -> web.WebSocketResponse:
     runs: Path = request.app["runs"]
     runs.mkdir(parents=True, exist_ok=True)
     output = WebSocketOutput(ws, runs / f"session-{time.strftime('%Y%m%d-%H%M%S')}.jsonl")
-    session = Session(request.app["settings"], request.app["http"], output)
+    tools_factory = request.app["tools_factory"]
+    tools = tools_factory(request.app["http"]) if tools_factory else (ToolRegistry([]) if request.app["fake"] else None)
+    session = Session(request.app["settings"], request.app["http"], output, tools=tools)
     entry = (ws, session)
     request.app["active_sessions"].add(entry)
     try:
@@ -126,7 +149,10 @@ async def websocket(request: web.Request) -> web.WebSocketResponse:
         await ws.close()
         output.close()
         return ws
+    request.app["ready_services"].add("atd")  # the turn-detection WebSocket opened, so the ATD is up
     await output.event({"type": "ready"})
+    if request.app["settings"].greet_on_start:
+        session.greet()
     try:
         async for message in ws:
             if message.type == WSMsgType.BINARY:
@@ -156,12 +182,15 @@ def make_app(
     fake: bool = False,
     runs: Path | None = None,
     stop_containers=None,
+    tools_factory=None,
 ) -> web.Application:
-    app = web.Application()
+    app = web.Application(middlewares=[revalidate_frontend])
     app["settings"], app["fake"] = settings, fake
     app["runs"] = runs or Path(__file__).resolve().parent / "runs"
     app["active_sessions"] = set()
+    app["ready_services"] = set()  # services whose start-up check answered (see hangup)
     app["stop_containers"] = stop_containers or stop_modal_containers
+    app["tools_factory"] = tools_factory
 
     async def http_session(app: web.Application):
         app["http"] = aiohttp.ClientSession()

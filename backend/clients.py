@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import base64
 import json
+import time
 import logging
+import re
 from collections.abc import AsyncIterator
 
 import aiohttp
 
+from .activity import NULL, Activity
 from .config import Settings
 
 log = logging.getLogger("backend.clients")
@@ -52,33 +56,75 @@ class TurnDetector:
         await self.ws.close()
 
 
+TOOL_NAME = re.compile(r"<function=([a-zA-Z0-9_-]+)>")
+
+
+def request_summary(body: dict) -> dict:
+    """What a Thinker request asks for, without its audio or text."""
+    messages = body["messages"]
+    audio = sum(1 for m in messages if isinstance(m.get("content"), list)
+                for part in m["content"] if part.get("type") == "input_audio")
+    system = messages[0].get("content") if messages and messages[0].get("role") == "system" else ""
+    # WAV bytes are 3/4 of the base64 length; 16 kHz mono PCM16 is 32000 bytes a second (header ignored).
+    audio_s = sum(len(part["input_audio"].get("data") or "") * 3 / 4 / 32000 for m in messages
+                  if isinstance(m.get("content"), list) for part in m["content"] if part.get("type") == "input_audio")
+    return {"messages": len(messages), "audio_parts": audio, "audio_s": round(audio_s, 1),
+            "roles": "".join({"system": "S", "user": "U", "assistant": "A", "tool": "T"}.get(m["role"], "?")
+                             for m in messages),
+            "system_chars": len(system) if isinstance(system, str) else 0,
+            "tools": [t["function"]["name"] for t in body.get("tools") or []],
+            "enable_thinking": body.get("enable_thinking"), "max_tokens": body.get("max_tokens")}
+
+
 class Thinker:
     """Streamed /v1/chat/completions of the Fish Thinker (sglang-omni with the streaming patch)."""
 
-    def __init__(self, http: aiohttp.ClientSession, settings: Settings) -> None:
-        self.http, self.settings = http, settings
+    def __init__(
+        self, http: aiohttp.ClientSession, settings: Settings, activity: Activity = NULL, purpose: str = "",
+    ) -> None:
+        self.http, self.settings, self.activity, self.purpose = http, settings, activity, purpose
         self.url = settings.thinker_url.rstrip("/") + "/v1/chat/completions"
         self.usage: dict | None = None
         self.finish_reason: str | None = None
+        self.tool_call_xml: str | None = None
 
-    async def stream(self, messages: list[dict]) -> AsyncIterator[str]:
+    async def stream(
+        self, messages: list[dict], *, enable_thinking: bool | None = None, max_tokens: int | None = None,
+        tools: list[dict] | None = None,
+    ) -> AsyncIterator[str]:
         """Yield text deltas. Closing the generator closes the request, which aborts the generation."""
         body = {
             "model": self.settings.thinker_model,
             "messages": messages,
             "stream": True,
-            "max_tokens": self.settings.thinker_max_tokens,
+            "max_tokens": self.settings.thinker_max_tokens if max_tokens is None else max_tokens,
             "temperature": self.settings.thinker_temperature,
         }
-        self.usage = self.finish_reason = None
+        if enable_thinking is not None:
+            body["enable_thinking"] = enable_thinking
+        if tools:
+            body["tools"] = tools
+        self.usage = self.finish_reason = self.tool_call_xml = None
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=120)
-        async with self.http.post(self.url, json=body, timeout=timeout) as reply:
+        activity = self.activity
+        # Serialized here so the log shows how much is uploaded each turn (all history audio is re-sent).
+        started = time.perf_counter()
+        payload = json.dumps(body).encode()
+        encode_ms = round((time.perf_counter() - started) * 1000, 1)
+        # Phases after start: headers (upload + Modal routing + whatever the server does before it answers),
+        # first_chunk (the server's first SSE event), first (first spoken text).
+        async with activity.span(purpose=self.purpose, body_kb=len(payload) // 1024, encode_ms=encode_ms,
+                                 **request_summary(body)), \
+                self.http.post(self.url, data=payload, headers={"Content-Type": "application/json"},
+                               timeout=timeout) as reply:
+            await activity.once("headers", status=reply.status)
             if reply.status != 200:
                 raise ServiceError(f"Thinker HTTP {reply.status}: {(await reply.text())[:300]}")
             async for raw in reply.content:
                 line = raw.strip()
                 if not line.startswith(b"data:") or line == b"data: [DONE]":
                     continue
+                await activity.once("first_chunk")
                 data = json.loads(line[5:])
                 if data.get("error"):
                     raise ServiceError(f"Thinker: {str(data['error'])[:300]}")
@@ -87,9 +133,47 @@ class Thinker:
                 for choice in data.get("choices") or []:
                     if choice.get("finish_reason"):
                         self.finish_reason = choice["finish_reason"]
-                    text = (choice.get("delta") or {}).get("content")
+                    delta = choice.get("delta") or {}
+                    call = delta.get("fish_tool_call")
+                    if tools and isinstance(call, str) and len(call) <= 8256:
+                        self.tool_call_xml = call
+                        name = TOOL_NAME.search(call)
+                        await activity.once("tool_call", name=name.group(1) if name else None)
+                    if delta.get("reasoning_content"):
+                        await activity.once("reasoning")
+                    text = delta.get("content")
                     if text:
+                        await activity.once("first", text=text[:40])
                         yield text
+            activity.result.update(
+                finish_reason=self.finish_reason, tool_call=self.tool_call_xml is not None,
+                prompt_tokens=(self.usage or {}).get("prompt_tokens"),
+                completion_tokens=(self.usage or {}).get("completion_tokens"),
+            )
+
+
+class Transcriber:
+    """Whisper /v1/audio/transcriptions on the TTS host: 16 kHz mono PCM16 in, text out."""
+
+    def __init__(self, http: aiohttp.ClientSession, settings: Settings) -> None:
+        self.http, self.settings = http, settings
+        self.url = (settings.stt_url or settings.tts_url).rstrip("/") + "/v1/audio/transcriptions"
+        self.available = settings.stt_enabled
+
+    async def transcribe(self, pcm: bytes) -> dict | None:
+        """``{"text", "audio_s", "wait_ms", "ms"}``, or None when the host has no transcription endpoint."""
+        if not self.available:
+            return None
+        body = {"audio": base64.b64encode(pcm).decode(), "sample_rate": 16000,
+                "language": self.settings.stt_language or None}
+        async with self.http.post(self.url, json=body, timeout=aiohttp.ClientTimeout(total=30)) as reply:
+            if reply.status == 404:  # a TTS host deployed before Whisper was added
+                self.available = False
+                log.warning("TTS host has no /v1/audio/transcriptions; caller turns stay audio only")
+                return None
+            if reply.status != 200:
+                raise ServiceError(f"STT HTTP {reply.status}: {(await reply.text())[:300]}")
+            return await reply.json()
 
 
 class Speech:
@@ -200,13 +284,13 @@ async def stop_modal_containers(
     settings: Settings,
     run_cmd=_run_cli,
 ) -> list[str]:
-    """Stop every running Modal container belonging to ``settings.modal_app_name``."""
+    """Stop every running Modal container belonging to one of ``settings.modal_app_names``."""
     import asyncio
     import shutil
     import sys
     from pathlib import Path
 
-    sibling = Path(sys.executable).resolve().parent / settings.modal_cli
+    sibling = Path(sys.executable).parent / settings.modal_cli
     modal_bin = (
         shutil.which(settings.modal_cli)
         or (str(sibling) if sibling.is_file() else None)
@@ -220,7 +304,7 @@ async def stop_modal_containers(
     if rc == 0 and "[" in out:
         try:
             for app in _parse_json_array(out):
-                if isinstance(app, dict) and _row_field(app, "name", "app_name", "description") == settings.modal_app_name:
+                if isinstance(app, dict) and _row_field(app, "name", "app_name", "description") in settings.modal_app_names:
                     app_id = _row_field(app, "app_id", "id")
                     if app_id:
                         app_ids.add(app_id)
@@ -249,7 +333,7 @@ async def stop_modal_containers(
         if app_ids:
             if row_app_id and row_app_id not in app_ids:
                 continue
-        elif row_app_name != settings.modal_app_name:
+        elif row_app_name not in settings.modal_app_names:
             continue
         seen.add(cid)
         container_ids.append(cid)
