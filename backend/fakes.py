@@ -66,6 +66,7 @@ class FakeState:
     playing_messages: list[bool] = field(default_factory=list)
     thinker_delay_s: float = 0.02  # between deltas
     tts_speed: float = 2.0  # audio seconds per wall second
+    tts_word_marks: bool = True  # False: live TTS sends only "text_consumed" marks, as the real server does
     speech_threshold: float = 0.05  # RMS that counts as speech
     thinker_error: str | None = None  # when set, every chat request is rejected with this message
 
@@ -326,7 +327,11 @@ async def live_speech(request: web.Request) -> web.StreamResponse:
                 pending = pending[match.end():]
                 samples += FAKE_WORD_SAMPLES
                 await ws.send_bytes(pcm)
-                await ws.send_json({"type": "mark", "text_chars": chars, "audio_samples": samples})
+                if state.tts_word_marks:
+                    await ws.send_json({"type": "mark", "text_chars": chars, "audio_samples": samples})
+                else:
+                    await ws.send_json({"type": "mark", "kind": "text_consumed",
+                                        "text_chars": chars + len(pending), "audio_samples": samples})
                 await asyncio.sleep(0.2 / state.tts_speed)
             if ended:
                 await ws.send_json({"type": "done"})

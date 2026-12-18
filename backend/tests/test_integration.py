@@ -192,6 +192,23 @@ def test_barge_in_keeps_only_what_was_heard(tmp_path):
     assert "What can I do" not in heard
 
 
+def test_live_barge_in_keeps_heard_text_without_word_marks(tmp_path):
+    """The real live TTS sends only text_consumed marks. An interrupted reply must still keep what was heard,
+    or the Thinker sees an empty turn and says the same reply again."""
+    async def scenario(b: Browser) -> None:
+        b.autoplay = False
+        await b.say(silence(0.64) + speech(1.0) + silence(1.0))
+        await b.wait_for("metrics", reply=1)
+        await b.play(1300)
+        await b.say(speech(1.0) + silence(1.0))
+        barge = await b.wait_for("barge_in")
+        assert barge["heard"].startswith("[happy] Hi there") and barge["heard"].endswith("...")
+        assert "What can I do" not in barge["heard"]
+
+    state = FakeState(tts_speed=8, tts_word_marks=False)
+    asyncio.run(call(scenario, tmp_path, state, live=True))
+
+
 def test_reply_error_is_reported(tmp_path):
     async def scenario(b: Browser) -> None:
         await b.say(silence(0.64) + speech(1.0) + silence(1.0))

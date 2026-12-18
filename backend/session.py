@@ -108,6 +108,7 @@ class Spoken:
     start_ms: float
     end_ms: float | None = None
     marks: list[tuple[float, int]] = field(default_factory=list)
+    consumed: list[tuple[float, int]] = field(default_factory=list)  # (ms, chars) the TTS had read by then
     live: bool = False
     complete: bool = False
 
@@ -122,9 +123,13 @@ class Spoken:
             offset = next((chars for ms, chars in reversed(self.marks) if ms <= played_ms), 0)
             return max((word.end() for word in WORD.finditer(self.segment.text)
                         if word.end() <= offset), default=0)
-        if (self.live or not self.complete) and not estimate:
+        if not self.live and not self.complete and not estimate:
             return 0
         words = list(WORD.finditer(self.segment.text))
+        if self.consumed:
+            # Without word marks, audio up to a point cannot hold text the TTS had not read by then.
+            limit = next((chars for ms, chars in reversed(self.consumed) if ms <= played_ms), 0)
+            words = [word for word in words if word.end() <= limit]
         elapsed = played_ms - self.start_ms
         if self.complete:
             count = int(len(words) * elapsed / (self.end_ms - self.start_ms))
@@ -572,9 +577,17 @@ class Session:
             instruction += " If the caller explicitly asks to stop the running tool, return only [cancel_tool]."
         if continuation:
             controls["[continue]"] = "continue"
-            instruction += (" If the caller is asking to continue the earlier saved reply, return only [continue]."
+            instruction += (" Return only [continue] when the caller explicitly asks you to go back to and finish the"
+                            " earlier saved reply; a hesitation, \"wait\" or a question is not such a request."
                             f" Its remaining text was {json.dumps(continuation.text)}.")
-        messages[0]["content"] += instruction + " Otherwise answer the caller's new turn."
+        instruction += " Otherwise answer the caller's new turn."
+        if interruption or continuation:
+            # Without this the Thinker often says the interrupted reply again from the start, nearly word for word.
+            instruction += (" The caller already heard your earlier replies up to where they were cut off."
+                            " Never say an earlier reply again, in full or reworded, and never read out the unspoken"
+                            " or remaining text above: it is only for choosing a control reply. If the caller asks"
+                            " why, doubts or questions what you said, respond to that directly with something new.")
+        messages[0]["content"] += instruction
         if self.settings.thinker_two_pass:
             messages[0]["content"] += "\n\n" + THINK_ROUTING_RULE
         tools = self.tools.definitions()
@@ -788,6 +801,7 @@ class Session:
                         if (type(chars) is int and 0 <= chars <= len(spoken.segment.text)
                                 and type(samples) is int and samples >= 0):
                             if event.get("kind") == "text_consumed":
+                                spoken.consumed.append((spoken.start_ms + samples * 1000 / AGENT_RATE, chars))
                                 await self.output.event({"type": "tts_mark", "reply": reply.number,
                                                          "utterance": spoken.segment.index, "text_chars": chars,
                                                          "audio_samples": samples})
