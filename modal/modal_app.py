@@ -3,7 +3,7 @@
 Separates the three models into independent Modal services so they cold-start
 in parallel and scale independently:
   - ThinkerServer (1x H200) : OpenAI-compatible /v1/chat/completions
-  - TTSServer     (1x L4)   : OpenAI-compatible /v1/audio/speech (GPU snapshot enabled)
+  - TTSServer     (1x L4)   : /v1/audio/speech and Whisper /v1/audio/transcriptions (GPU snapshot enabled)
   - ATDServer     (1x L4)   : WebSocket /v1/atd/session (GPU snapshot enabled)
 
 All inference parameters are controlled per-request by the external backend
@@ -19,7 +19,14 @@ from pathlib import Path
 
 import modal
 
-APP_NAME = "fish-realtime1-mini-test"
+APP_NAME = "fish-realtime1-mini-test"  # the original app with all three services
+# Each service also deploys as its own app, so changing one never redeploys (or re-snapshots) the others:
+#   FISH_SERVICE=thinker modal deploy modal/modal_app.py   (likewise tts, atd)
+# Without FISH_SERVICE this file defines the original three-service app unchanged.
+SERVICE_APPS = {"thinker": "fish-rt1-thinker", "tts": "fish-rt1-tts", "atd": "fish-rt1-atd"}
+SERVICE = os.environ.get("FISH_SERVICE", "")
+if SERVICE and SERVICE not in SERVICE_APPS:
+    raise SystemExit(f"FISH_SERVICE must be one of {sorted(SERVICE_APPS)}, not {SERVICE!r}")
 VOLUME_NAME = "fish-realtime1-mini-weights"
 MODELS_DIR = "/models"
 CHECKPOINTS_DIR = f"{MODELS_DIR}/checkpoints"
@@ -33,7 +40,7 @@ PATCHES_DIR = Path(__file__).resolve().parent / "patches"
 THINKER_STREAMING_PATCH = "sglang-omni-fish-thinker-streaming.patch"
 # Hidden <think> reasoning before each reply. thinker.yaml ships with it off; the server keeps only the
 # text after </think>, so the thinking is never spoken, but it delays the first audio. Server-wide only:
-# the request schema has no per-request switch. Changing it needs a redeploy and a new snapshot.
+# clients can override the factory default with the optional enable_thinking request field.
 THINKER_ENABLE_THINKING = False
 
 MODEL_SPECS = {
@@ -53,7 +60,9 @@ MODEL_SPECS = {
 
 volume = modal.Volume.from_name(VOLUME_NAME, create_if_missing=True)
 
-image = (
+# Shared sglang-omni + fish-realtime base at the pinned commits, without local patches. The ATD runs on this
+# base directly, so editing the Thinker patch does not change the ATD image or invalidate its GPU snapshot.
+base_image = (
     modal.Image.from_registry("zhaochenyang20/sglang-omni:dev")
     .env(
         {
@@ -80,6 +89,14 @@ image = (
         f" && git -C {FISH_REALTIME_DIR} checkout -q {FISH_REALTIME_COMMIT}"
         f" && git -C {SGLANG_OMNI_DIR} rev-parse HEAD && git -C {FISH_REALTIME_DIR} rev-parse HEAD",
     )
+)
+
+# ATD image: the unpatched base only (fish-realtime's atd_server does not import the patched sglang-omni code).
+atd_image = base_image
+
+# Thinker image (also used by download_models): the base plus the local Thinker streaming patch.
+image = (
+    base_image
     # Local patch: streamed /v1/chat/completions for the Fish Thinker stage (upstream accepts only stream=false).
     .add_local_file(str(PATCHES_DIR / THINKER_STREAMING_PATCH), f"/opt/patches/{THINKER_STREAMING_PATCH}", copy=True)
     .run_commands(
@@ -106,6 +123,12 @@ tts_image = (
         "uvicorn[standard]==0.58.0",
         "numpy==2.5.5",
     )
+    # Whisper weights for the caller transcripts (stt.py), baked into the image (about 1.6 GB).
+    .run_commands(
+        "python -c \"from huggingface_hub import snapshot_download; snapshot_download("
+        "'openai/whisper-large-v3-turbo', local_dir='/opt/whisper', "
+        "allow_patterns=['*.json', '*.txt', 'model.safetensors'])\""
+    )
     .env({"HF_HUB_OFFLINE": "1", "PYTHONUNBUFFERED": "1"})
     .add_local_file(str(Path(__file__).resolve().parent / "tts_server.py"), "/opt/tts_server.py", copy=True)
     .apt_install("patch")
@@ -116,14 +139,39 @@ tts_image = (
         "grep -n live_text /opt/trial/faster_qwen3_tts/model.py",
     )
     .add_local_file(str(Path(__file__).with_name("live_tts.py")), "/opt/live_tts.py", copy=True)
-    # $0 GPU check: fails the image build if the Mimi RoPE fix does not take effect.
-    .run_commands('python -c "import sys; sys.path.insert(0, \'/opt\'); import tts_server; tts_server.build_time_check()"')
+    .add_local_file(str(Path(__file__).with_name("stt.py")), "/opt/stt.py", copy=True)
+    # $0 GPU checks: fail the image build if the Mimi RoPE fix does not take effect or Whisper is missing.
+    .run_commands(
+        'python -c "import sys; sys.path.insert(0, \'/opt\'); import tts_server; tts_server.build_time_check()"',
+        'python -c "import sys; sys.path.insert(0, \'/opt\'); import stt; stt.build_time_check()"',
+    )
 )
 
-app = modal.App(APP_NAME)
+if SERVICE:
+    # Containers import this module too; baking the variable into the images keeps the same app there.
+    image, tts_image, atd_image = (i.env({"FISH_SERVICE": SERVICE}) for i in (image, tts_image, atd_image))
+
+app = modal.App(SERVICE_APPS.get(SERVICE, APP_NAME))
 
 
-@app.function(
+def service(name: str, **options):
+    """``app.cls(**options)`` when this deploy includes the service ``name``; otherwise leave the class out."""
+
+    def register(cls):
+        return app.cls(**options)(cls) if SERVICE in ("", name) else cls
+
+    return register
+
+
+def function(name: str, **options):
+    def register(fn):
+        return app.function(**options)(fn) if SERVICE in ("", name) else fn
+
+    return register
+
+
+@function(
+    "thinker",
     image=image,
     volumes={MODELS_DIR: volume},
     timeout=3600,
@@ -233,7 +281,8 @@ def _stop_proc(proc: subprocess.Popen[bytes] | None, name: str) -> None:
             proc.kill()
 
 
-@app.cls(
+@service(
+    "thinker",
     image=image,
     gpu="H200",
     # GPU snapshot copies device memory into host RAM; 64 GB was killed with exit 137 in Experiment 1.
@@ -309,7 +358,8 @@ class ThinkerServer:
         pass
 
 
-@app.cls(
+@service(
+    "tts",
     image=tts_image,
     gpu="L4",
     memory=32768,
@@ -350,24 +400,32 @@ class TTSServer:
         )
         print("Running CUDA Graph warmup ...")
         self.model.warmup()
-        print("FasterQwen3TTS is ready for snapshot.")
+        from stt import Whisper
+
+        print("Loading Whisper ...")
+        self.whisper = Whisper()
+        self.whisper.warmup()
+        print("FasterQwen3TTS and Whisper are ready for snapshot.")
 
     @modal.asgi_app()
     def serve(self):
-        """Expose OpenAI-compatible TTS endpoints (/v1/audio/speech, /v1/audio/voices, /health)."""
+        """Expose TTS endpoints (/v1/audio/speech, /v1/audio/voices, /health) and /v1/audio/transcriptions."""
         import sys
 
         if "/opt" not in sys.path:
             sys.path.insert(0, "/opt")
         from tts_server import create_tts_app
 
-        return create_tts_app(self.model, "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice")
+        return create_tts_app(self.model, "Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", self.whisper)
 
 
-@app.cls(
-    image=image,
+@service(
+    "atd",
+    image=atd_image,
     gpu="L4",
-    memory=16384,
+    # GPU snapshots copy VRAM (L4: 24 GB) into host RAM on top of the process itself; 16 GB was killed
+    # with "Runner was terminated while exceeding its memory request" while creating the snapshot.
+    memory=49152,
     volumes={MODELS_DIR: volume},
     min_containers=0,
     max_containers=1,

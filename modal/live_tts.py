@@ -12,6 +12,7 @@ class Voice(BaseModel):
     language: str = Field(max_length=80)
     instructions: str | None = Field(default=None, max_length=512)
     chunk_size: int = Field(default=8, ge=1, le=32)
+    alignment_marks: bool = False
 
 
 def token_ids(model, text):
@@ -19,7 +20,7 @@ def token_ids(model, text):
     return qwen._tokenize_texts([qwen._build_assistant_text(text)])[0][:, 3:-5]
 
 
-def embeddings(model, prefix, deltas):
+def embeddings(model, prefix, deltas, consumed=None):
     import torch
 
     talker = model.model.model.talker
@@ -39,7 +40,11 @@ def embeddings(model, prefix, deltas):
             raise ValueError("Previously consumed text tokens changed")
         if ids.shape[1] > count:
             block = talker.text_projection(talker.get_text_embeddings()(ids[:, count:]))
-            yield from block.split(1, dim=1)
+            rows = block.split(1, dim=1)
+            yield from rows[:-1]
+            if consumed is not None:
+                consumed(len(stable))
+            yield rows[-1]
             committed = ids
         if delta is None:
             return
@@ -65,10 +70,13 @@ def register_live(app, model, lock, pcm16):
         def generate(config):
             source = deltas()
             text = ""
+            leading_chars = 0
             for delta in source:
                 if delta is None:
                     break
-                text = (text + delta).lstrip()
+                combined = text + delta
+                text = combined.lstrip()
+                leading_chars += len(combined) - len(text)
                 if " " in text:
                     break
             if not text:
@@ -82,14 +90,20 @@ def register_live(app, model, lock, pcm16):
                 else:
                     yield None
 
+            consumed_chars = len(prefix)
+
+            def consumed(chars):
+                nonlocal consumed_chars
+                consumed_chars = chars
+
             for audio, _, _ in model.generate_custom_voice_streaming(
                 text=prefix, speaker=config.voice, language=config.language,
                 instruct=config.instructions, chunk_size=config.chunk_size,
-                non_streaming_mode=False, live_text=embeddings(model, prefix, continuation()),
+                non_streaming_mode=False, live_text=embeddings(model, prefix, continuation(), consumed),
             ):
                 if stopped.is_set():
                     return
-                yield pcm16(audio)
+                yield pcm16(audio), leading_chars + consumed_chars
 
         async def receive():
             total = 0
@@ -112,6 +126,7 @@ def register_live(app, model, lock, pcm16):
         async def synthesize(config):
             async with lock:
                 audio = generate(config)
+                audio_samples = 0
                 try:
                     while True:
                         step = asyncio.create_task(asyncio.to_thread(next, audio, None))
@@ -124,7 +139,12 @@ def register_live(app, model, lock, pcm16):
                             raise
                         if chunk is None:
                             break
-                        await ws.send_bytes(chunk)
+                        pcm, chars = chunk
+                        audio_samples += len(pcm) // 2
+                        await ws.send_bytes(pcm)
+                        if config.alignment_marks:
+                            await ws.send_json({"type": "mark", "kind": "text_consumed",
+                                                "text_chars": chars, "audio_samples": audio_samples})
                 finally:
                     audio.close()
             await ws.send_json({"type": "done"})

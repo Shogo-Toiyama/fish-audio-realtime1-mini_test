@@ -1,10 +1,68 @@
+diff --git a/sglang_omni/client/client.py b/sglang_omni/client/client.py
+index f492671..98fe9ea 100644
+--- a/sglang_omni/client/client.py
++++ b/sglang_omni/client/client.py
+@@ -352,6 +352,7 @@ class Client:
+         result = CompletionResult(
+             request_id=request_id,
+             text=full_text,
++            fish_tool_call=last_chunk.fish_tool_call,
+             audio=audio,
+             media=last_chunk.media,
+             finish_reason=finish_reason or "stop",
+@@ -448,6 +449,7 @@ class Client:
+                 stream_chunk = CompletionStreamChunk(
+                     request_id=request_id,
+                     text=text,
++                    fish_tool_call=chunk.fish_tool_call,
+                     modality=chunk.modality,
+                     audio_b64=audio_b64,
+                     finish_reason=chunk.finish_reason,
+@@ -866,6 +868,9 @@ class Client:
+                 return chunk
+             else:
+                 pass
++            fish_tool_call = result.get("fish_tool_call")
++            if isinstance(fish_tool_call, str):
++                chunk.fish_tool_call = fish_tool_call
+             text = result.get("text")
+             if isinstance(text, str):
+                 chunk.text = text
+diff --git a/sglang_omni/client/types.py b/sglang_omni/client/types.py
+index 2a6823d..a279ef1 100644
+--- a/sglang_omni/client/types.py
++++ b/sglang_omni/client/types.py
+@@ -234,6 +234,7 @@ class GenerateChunk:
+     n_best: list[TranscriptHypothesis] | None = None
+     no_speech_prob: float | None = None
+     language_probability: float | None = None
++    fish_tool_call: str | None = None
+
+     @property
+     def reported_finish_reason(self) -> str:
+@@ -391,6 +392,7 @@ class CompletionResult:
+     n_best: list[TranscriptHypothesis] | None = None
+     no_speech_prob: float | None = None
+     language_probability: float | None = None
++    fish_tool_call: str | None = None
+
+
+ @dataclass
+@@ -405,6 +407,7 @@ class CompletionStreamChunk:
+     usage: UsageInfo | None = None
+     spec_tokens_details: SpecTokensDetailsDict | None = None
+     stage_name: str | None = None
++    fish_tool_call: str | None = None
+
+
+ @dataclass
 diff --git a/sglang_omni/models/fish_realtime/engine.py b/sglang_omni/models/fish_realtime/engine.py
-index 8a59088..8bbf1f0 100644
+index 8a59088..d0699c6 100644
 --- a/sglang_omni/models/fish_realtime/engine.py
 +++ b/sglang_omni/models/fish_realtime/engine.py
 @@ -13,6 +13,7 @@ from sglang.srt.managers.embed_types import PositionalEmbeds
  from sglang.srt.managers.io_struct import GenerateReqInput
- 
+
  from sglang_omni.models.fish_realtime.frontend import Completion, FishFrontend
 +from sglang_omni.models.fish_realtime.speech_stream import SpeakableTextStream
  from sglang_omni.models.fish_realtime.srt_backbone import (
@@ -18,9 +76,12 @@ index 8a59088..8bbf1f0 100644
  from sglang_omni.scheduling.threaded_simple_scheduler import ThreadedSimpleScheduler
  from sglang_omni.utils.checkpoint import resolve_checkpoint
  from sglang_omni.utils.device import resolve_concrete_device
-@@ -93,6 +95,9 @@ class FishThinkerScheduler(ThreadedSimpleScheduler[StagePayload, StagePayload]):
+@@ -91,8 +93,11 @@ class FishThinkerScheduler(ThreadedSimpleScheduler[StagePayload, StagePayload]):
+
+     def prepare(
          self, payload: StagePayload, cancel: threading.Event
-     ) -> GenerateReqInput:
+-    ) -> GenerateReqInput:
++    ) -> tuple[GenerateReqInput, bool, bool]:
          params = set_sampling_fields(payload.request.params)
 +        # A streamed request sends its speakable text as it is decoded (see complete()).
 +        stream = bool(params.pop("stream", False))
@@ -28,21 +89,54 @@ index 8a59088..8bbf1f0 100644
          if "max_new_tokens" in params:
              params["max_tokens"] = params.pop("max_new_tokens")
          else:
-@@ -133,7 +138,7 @@ class FishThinkerScheduler(ThreadedSimpleScheduler[StagePayload, StagePayload]):
+@@ -100,7 +105,14 @@ class FishThinkerScheduler(ThreadedSimpleScheduler[StagePayload, StagePayload]):
+         request = Completion.model_validate(
+             {**params, "messages": payload.request.inputs}
+         )
+-        token_ids, audio_embeddings = self.frontend.prepare(request, cancel)
++        enable_thinking = (
++            self.frontend.enable_thinking
++            if request.enable_thinking is None
++            else request.enable_thinking
++        )
++        token_ids, audio_embeddings = self.frontend.prepare(
++            request, cancel, enable_thinking=enable_thinking
++        )
+         context_length = self.engine.tokenizer_manager.model_config.context_len
+         audio_positions = [
+             index
+@@ -123,7 +135,7 @@ class FishThinkerScheduler(ThreadedSimpleScheduler[StagePayload, StagePayload]):
+             overrides = PositionalEmbeds(
+                 audio_embeddings.cpu().contiguous(), audio_positions
+             )
+-        return GenerateReqInput(
++        generate_input = GenerateReqInput(
+             rid=payload.request_id,
+             input_ids=token_ids,
+             positional_embed_overrides=overrides,
+@@ -133,13 +145,14 @@ class FishThinkerScheduler(ThreadedSimpleScheduler[StagePayload, StagePayload]):
                  "stop_token_ids": [self.frontend.eos_token_id],
                  "skip_special_tokens": False,
              },
 -            stream=False,
 +            stream=stream,
          )
- 
++        return generate_input, enable_thinking, bool(request.tools)
+
      async def complete(self, payload: StagePayload) -> StagePayload:
-@@ -147,15 +152,48 @@ class FishThinkerScheduler(ThreadedSimpleScheduler[StagePayload, StagePayload]):
+         cancel = threading.Event()
+         try:
+-            generate_input = await asyncio.get_running_loop().run_in_executor(
++            generate_input, enable_thinking, allow_tools = await asyncio.get_running_loop().run_in_executor(
+                 self.encoder_pool, self.prepare, payload, cancel
+             )
+         except ValueError as error:
+@@ -147,15 +160,48 @@ class FishThinkerScheduler(ThreadedSimpleScheduler[StagePayload, StagePayload]):
          finally:
              cancel.set()
          tokenizer_manager = self.engine.tokenizer_manager
 +        speech_stream = (
-+            SpeakableTextStream(UNSPEAKABLE_MARKERS, self.frontend.enable_thinking)
++            SpeakableTextStream(UNSPEAKABLE_MARKERS, enable_thinking)
 +            if generate_input.stream
 +            else None
 +        )
@@ -87,13 +181,27 @@ index 8a59088..8bbf1f0 100644
          generation = output["meta_info"]
          finish_reason = generation["finish_reason"]["type"]
          if finish_reason not in ("length", "stop"):
-@@ -177,12 +215,15 @@ class FishThinkerScheduler(ThreadedSimpleScheduler[StagePayload, StagePayload]):
-             if self.frontend.enable_thinking
+@@ -174,15 +220,28 @@ class FishThinkerScheduler(ThreadedSimpleScheduler[StagePayload, StagePayload]):
+         completion_tokens = generation["completion_tokens"]
+         speech = (
+             generated.partition("</think>")[2]
+-            if self.frontend.enable_thinking
++            if enable_thinking
              else generated
          )
++        before_tool, marker, tool_tail = speech.partition("<tool_call>")
++        has_tool_call = bool(
++            allow_tools and marker
++            and not any(tag in before_tool.lower() for tag in UNSPEAKABLE_MARKERS)
++        )
++        tool_call = ""
++        if has_tool_call and finish_reason == "stop" and len(tool_tail) <= 8192:
++            tool_call = marker + tool_tail.rstrip()
 +        if speech_stream is not None:
 +            # The client sends only what this text adds to the streamed deltas.
 +            final_text = speech_stream.sent
++        elif has_tool_call:
++            final_text = before_tool.strip()
 +        elif any(marker in speech.lower() for marker in UNSPEAKABLE_MARKERS):
 +            final_text = ""
 +        else:
@@ -108,10 +216,14 @@ index 8a59088..8bbf1f0 100644
              "modality": "text",
              "finish_reason": finish_reason,
              "usage": {
-@@ -193,6 +234,28 @@ class FishThinkerScheduler(ThreadedSimpleScheduler[StagePayload, StagePayload]):
+@@ -191,8 +250,32 @@ class FishThinkerScheduler(ThreadedSimpleScheduler[StagePayload, StagePayload]):
+                 "total_tokens": prompt_tokens + completion_tokens,
+             },
          }
++        if has_tool_call:
++            payload.data["fish_tool_call"] = tool_call
          return payload
- 
+
 +    def decode_reply(self, output_token_ids: list[int]) -> str:
 +        """Decode the cumulative reply so far, without its end-of-sequence token."""
 +        token_ids = list(output_token_ids)
@@ -137,6 +249,61 @@ index 8a59088..8bbf1f0 100644
      async def cancel_engine_tasks(self) -> None:
          self.engine.tokenizer_manager.abort_request(abort_all=True)
          tasks = [
+diff --git a/sglang_omni/models/fish_realtime/frontend.py b/sglang_omni/models/fish_realtime/frontend.py
+index 164fde8..42dd050 100644
+--- a/sglang_omni/models/fish_realtime/frontend.py
++++ b/sglang_omni/models/fish_realtime/frontend.py
+@@ -15,7 +15,7 @@ import numpy as np
+ import torch
+ import torch.nn.functional as F
+ from accelerate import init_empty_weights
+-from pydantic import BaseModel, ConfigDict, Field
++from pydantic import BaseModel, ConfigDict, Field, StrictBool
+ from safetensors import safe_open
+ from torch import nn
+ from transformers import AutoTokenizer
+@@ -68,7 +68,7 @@ class TextPart(BaseModel):
+
+
+ class Message(BaseModel):
+-    role: Literal["system", "user", "assistant"]
++    role: Literal["system", "user", "assistant", "tool"]
+     content: str | list[AudioPart | TextPart]
+
+
+@@ -77,8 +77,10 @@ class Completion(BaseModel):
+     model: str = MODEL
+     messages: list[Message] = Field(min_length=1, max_length=40)
+     stream: Literal[False] = False
++    enable_thinking: StrictBool | None = None
+     max_tokens: int = Field(default=512, gt=0, le=2048)
+     temperature: float = Field(default=0.6, ge=0, le=2)
++    tools: list[dict[str, object]] | None = Field(default=None, max_length=32)
+
+
+ def decode_pcm(audio: InputAudio) -> torch.Tensor:
+@@ -234,7 +236,7 @@ class FishFrontend:
+
+     @torch.inference_mode()
+     def prepare(
+-        self, request: Completion, cancel: threading.Event
++        self, request: Completion, cancel: threading.Event, *, enable_thinking: bool
+     ) -> tuple[list[int], torch.Tensor | None]:
+         """Return prompt token IDs and one audio embedding row per audio placeholder."""
+         if not any(message.role == "user" for message in request.messages) or any(
+@@ -298,9 +300,10 @@ class FishFrontend:
+             messages,
+             tokenize=False,
+             add_generation_prompt=True,
+-            enable_thinking=self.enable_thinking,
++            enable_thinking=enable_thinking,
++            tools=request.tools,
+         )
+-        if not self.enable_thinking and not prompt.rstrip().endswith("</think>"):
++        if not enable_thinking and not prompt.rstrip().endswith("</think>"):
+             raise ValueError("Fish chat template did not close the reasoning block")
+         else:
+             pass
 diff --git a/sglang_omni/models/fish_realtime/speech_stream.py b/sglang_omni/models/fish_realtime/speech_stream.py
 new file mode 100644
 index 0000000..c01ce5a
@@ -201,3 +368,78 @@ index 0000000..c01ce5a
 +        delta = speakable[len(self.sent) :]
 +        self.sent = speakable
 +        return delta
+diff --git a/sglang_omni/serve/openai_api.py b/sglang_omni/serve/openai_api.py
+index 179488e..0510831 100644
+--- a/sglang_omni/serve/openai_api.py
++++ b/sglang_omni/serve/openai_api.py
+@@ -1148,6 +1148,9 @@ async def chat_non_stream(
+     else:
+         pass
+
++    if result.fish_tool_call is not None:
++        message["fish_tool_call"] = result.fish_tool_call
++
+     if isinstance(result, UMMCompletionResult):
+         message["segments"] = [segment.to_dict() for segment in result.segments]
+     else:
+@@ -1285,7 +1288,7 @@ async def chat_stream_events(
+                     and chunk.audio_b64 is not None
+                     and "audio" in requested_modalities
+                 )
+-                if not has_payload:
++                if not has_payload and chunk.fish_tool_call is None:
+                     continue
+                 else:
+                     pass
+@@ -1296,7 +1299,8 @@ async def chat_stream_events(
+             segment = (
+                 chunk.segment if isinstance(chunk, UMMCompletionStreamChunk) else None
+             )
+-            emit = segment is not None
++            emit = segment is not None or chunk.fish_tool_call is not None
++            delta.fish_tool_call = chunk.fish_tool_call
+
+             # Send role on first chunk
+             if not role_sent:
+@@ -1494,7 +1498,11 @@ def build_chat_generate_request(req: ChatCompletionRequest) -> GenerateRequest:
+     else:
+         pass
+
+-    extra_params: dict[str, int | float] = {}
++    extra_params: dict[str, object] = {}
++    if req.enable_thinking is not None:
++        extra_params["enable_thinking"] = req.enable_thinking
++    if req.tools:
++        extra_params["tools"] = req.tools
+     for field_name, value in (
+         ("talker_temperature", req.talker_temperature),
+         ("talker_top_p", req.talker_top_p),
+diff --git a/sglang_omni/serve/protocol.py b/sglang_omni/serve/protocol.py
+index dc329ee..3c3e958 100644
+--- a/sglang_omni/serve/protocol.py
++++ b/sglang_omni/serve/protocol.py
+@@ -14,6 +14,7 @@ from pydantic import (
+     ConfigDict,
+     Field,
+     SerializerFunctionWrapHandler,
++    StrictBool,
+     field_validator,
+     model_serializer,
+     model_validator,
+@@ -223,6 +224,8 @@ class ChatCompletionRequest(BaseModel):
+     messages: list[ChatMessage]
+
+     # Sampling parameters
++    enable_thinking: StrictBool | None = None  # Fish Thinker stage default when omitted.
++    tools: list[dict[str, object]] | None = Field(default=None, max_length=32)
+     temperature: float | None = None
+     top_p: float | None = None
+     top_k: int | None = None
+@@ -329,6 +332,7 @@ class ChatCompletionStreamDelta(BaseModel):
+     role: str | None = None
+     content: str | None = None
+     audio: ChatCompletionAudio | None = None
++    fish_tool_call: str | None = None
+
+
+ class ChatCompletionStreamChoice(BaseModel):

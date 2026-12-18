@@ -114,17 +114,21 @@ def _wav_header(sample_rate: int, num_channels: int = 1, bits_per_sample: int = 
     )
 
 
-def create_tts_app(model: Any, model_name: str) -> FastAPI:
-    """Create a FastAPI app bound to a pre-loaded FasterQwen3TTS instance."""
+def create_tts_app(model: Any, model_name: str, whisper: Any = None) -> FastAPI:
+    """Create a FastAPI app bound to a pre-loaded FasterQwen3TTS instance (and Whisper, if given)."""
     app = FastAPI(title="Qwen3-TTS (faster-qwen3-tts)")
     from live_tts import register_live
 
-    lock = asyncio.Lock()
+    lock = asyncio.Lock()  # one GPU job at a time: live speech, batch speech or transcription
     register_live(app, model, lock, _float_to_pcm16_bytes)
+    if whisper is not None:
+        from stt import register_stt
+
+        register_stt(app, whisper, lock)
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
-        return {"ok": True, "model": model_name, "backend": "faster-qwen3-tts"}
+        return {"ok": True, "model": model_name, "backend": "faster-qwen3-tts", "stt": whisper is not None}
 
     @app.get("/v1/audio/voices")
     async def list_voices() -> dict[str, Any]:
