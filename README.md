@@ -1,63 +1,62 @@
 # Fish Audio Realtime1-Mini Prototype
 
-An interactive voice AI prototype built on **Fish Audio Realtime1-Mini** and **Qwen3-TTS** to evaluate direct raw-audio reasoning, full-duplex turn detection, and natural conversational quality (primarily **English**, with **Italian** support) without an intermediate speech-to-text (STT) stage.
+A real-time, full-duplex voice AI prototype powered by **Fish Audio Realtime1-Mini** and **Qwen3-TTS**. When accessed via the web UI, the system processes live speech directly as raw audio—preserving tone and non-verbal cues—while handling turn-taking, live web research, and streaming speech output.
 
-## Overview
+![System Architecture](docs/architecture.png)
 
-- **Direct Audio Understanding**: Listens to raw caller audio directly, preserving non-verbal cues such as tone, hesitation/fillers, and ambient sounds.
-- **Full-Duplex Turn Control**: Uses an Audio Turn Detection (ATD) model to detect end-of-turn, backchannels, and user interruptions (barge-in) in real time.
-- **Commercially Usable Streaming TTS**: Uses **Qwen3-TTS** (Apache 2.0) for low-latency, multilingual speech synthesis across English, Italian, and other supported languages.
+## System Architecture
 
-## Models
+The live application runs across three layers:
 
-| Role | Model | Notes |
-| :--- | :--- | :--- |
-| **Reasoning (Ear + Brain)** | [`fishaudio/realtime1-mini-thinker`](https://huggingface.co/fishaudio/realtime1-mini-thinker) | 35B MoE (3B active) causal audio-reasoning model. Handles raw audio → thinking → response text / tool calling. (Fish Audio Community License v1.1) |
-| **Turn Detection** | [`fishaudio/realtime1-mini-atd`](https://huggingface.co/fishaudio/realtime1-mini-atd) | 4.86B multilingual turn detector classifying 8 conversational states every 320 ms. (Fish Audio Community License v1.1) |
-| **Speech Synthesis (TTS)** | [`Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) | 1.7B multilingual streaming TTS supporting English, Italian, and 8 other languages with built-in speakers and style instructions. (Apache 2.0) |
+1. **Web Client (`frontend/`)**: Captures microphone input as 16 kHz mono PCM16 using an AudioWorklet, streams it over WebSocket to the backend, plays incoming 24 kHz PCM16 audio chunks via a playback AudioWorklet, and immediately flushes the playback buffer on interruption while reporting exact playback progress (`played_ms`).
+2. **Session Orchestrator (`backend/`)**: Runs the per-call state machine (`backend/session.py`). It manages ATD turn events, clips caller audio, maintains conversation history, coordinates two-pass Thinker inference, validates and executes tools, and streams text deltas to TTS.
+3. **GPU Inference Services (`modal/`)**: Hosts the speech, turn-detection, and reasoning models as three independent Modal services (`ThinkerServer`, `TTSServer`, `ATDServer`). All inference parameters are controlled per request by the backend.
 
-## Running the Prototype
+## Models & Core Components
 
-The backend serves the web UI and WebSocket locally. In normal mode, it connects to the three models on Modal (`modal/modal_app.py`).
+| Role | Model / Component | Runtime & Hosting | Purpose |
+| :--- | :--- | :--- | :--- |
+| **Audio Reasoning & Tool Calling** | [`fishaudio/realtime1-mini-thinker`](https://huggingface.co/fishaudio/realtime1-mini-thinker) | `SGLang-Omni` on `1× H200` | 35B MoE (3B active) model that takes raw audio directly and outputs spoken text, `[think]` handoffs, or `<tool_call>` blocks. |
+| **Turn Detection** | [`fishaudio/realtime1-mini-atd`](https://huggingface.co/fishaudio/realtime1-mini-atd) | `atd_server` on `1× L4` (GPU Snapshot) | 4.86B streaming detector evaluating 16 kHz audio and playback state every 320 ms to classify turn events (`turn_start`, `eager`, `resumed`, `turn_end`, `backchannel`, etc.). |
+| **Speech Synthesis (TTS)** | [`Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) | `faster-qwen3-tts` (CUDA Graphs, single-process ASGI) on `1× L4` (GPU Snapshot) | Apache 2.0 streaming TTS generating 24 kHz PCM16 audio over WebSocket (`live_tts.py`) using speaker `Ryan` and a brisk conversational pace instruction. |
+| **History Transcription (STT)** | Whisper (`modal/stt.py`) | Co-located on `TTSServer` (`1× L4`) | Transcribes completed caller turns so older turns can be stored as compact text instead of re-uploading raw audio on every turn. |
+| **Web Research** | Brave Search + External LLMs (`backend/research.py`, `backend/article.py`) | Backend-orchestrated | Plans search queries (`claude-haiku-5-5` / `gemini-3.1-flash-lite`), fetches web pages, extracts article text, and streams evidence-grounded spoken answers (`claude-haiku-5-5`). |
 
-From the repository root, create the Python 3.11 environment and install the backend dependencies once.
+## What Happens During a Call
 
-```bash
-python3.11 -m venv .venv-backend
-source .venv-backend/bin/activate
-python -m pip install -r backend/requirements.txt
-```
+### 1. Call Start & Warmup
+- Pressing **Start call** opens a WebSocket session between the browser and `backend/server.py`, and establishes a streaming session with `ATDServer` (`/v1/atd/session`).
+- The backend warms up the Thinker and tool connections in parallel and plays an initial greeting.
 
-In each new terminal, activate the environment and start the backend.
+### 2. Continuous Audio & Speculative Early Start
+- The browser continuously streams 16 kHz mono PCM16 audio; `ATDServer` classifies turn state every 320 ms.
+- On `eager` (~0.6 s before `turn_end`), the backend speculatively starts Thinker inference:
+  - If the caller keeps talking (`resumed`), the speculative request is cancelled.
+  - If `turn_end` follows, the already-running response is adopted with minimal delay.
 
-```bash
-source .venv-backend/bin/activate
-python -m backend.server
-```
+### 3. Raw-Audio Input & History Compression
+- **Current turn**: Sent to Thinker as raw audio (base64 WAV) so tone, pacing, and non-verbal cues are preserved.
+- **Prior turns**: Transcribed into text by Whisper (`modal/stt.py`) so conversation history stays compact within Thinker's 8,192-token context window without re-uploading large audio payloads on every turn.
 
-To try the UI locally without calling Modal, run `python -m backend.server --fake` in the activated environment. This mode uses tones for speech and loudness for turn detection. The real models on Modal incur charges while their containers run and stop about five minutes after the last use.
+### 4. Two-Pass Reasoning
+- **Pass 1 (`thinking=false`)**: Runs by default to answer straightforward turns with minimal latency.
+- **Pass 2 (`thinking=true`)**: When multi-step reasoning is needed, Thinker outputs `[think]` followed by a brief holding sentence, and the backend hands off to a second pass with a larger reasoning token budget.
 
-Two-pass replies are on by default: the first pass answers without thinking or hands off to a second pass that thinks. In fake mode, let the first response finish, then speak again to hear the fake preamble and answer. The real Thinker endpoint needs the request-level thinking patch. Set `THINKER_TWO_PASS=0` to send one plain pass without routing. `THINKER_REASONING_MAX_TOKENS` sets the second pass budget, which defaults to 1800.
+### 5. Tool Execution & Web Research
+- When Thinker emits `<tool_call>` (`web_search` or `read_article`), `backend/tools.py` validates arguments against JSON Schema and dispatches execution.
+- `backend/research.py` plans queries, runs Brave Search, extracts article text (`backend/article.py`), keeps search results and extracted pages in session memory for follow-ups, and streams a spoken answer from the retrieved evidence.
 
-With the updated Thinker endpoint, set `BRAVE_SEARCH_API_KEY` in `backend/.env` to enable `web_search` on the local backend. A process environment value takes precedence. The backend owns tool registration, JSON Schema validation and execution. To add a tool, register its name, description, schema and async handler in the backend. The Thinker receives the available definitions with each request. Fake mode uses only injected test tools.
+### 6. Live Streaming TTS
+- Thinker's text deltas are streamed into one persistent `TTSServer` WebSocket per reply (`live_tts.py`).
+- Synthesis begins as soon as the first word boundary arrives, streaming 24 kHz PCM16 audio chunks back to the browser's playback AudioWorklet.
 
-Web research keeps search results for the current call. The Thinker can request a short search or ask `read_article` to inspect relevant pages and search again when the available evidence does not answer a follow-up. Set `ANTHROPIC_API_KEY` for Haiku to select sources, assess evidence and stream the research answer. Page extraction uses the backend's HTML parser. Article text and search results are held in memory for the session.
+### 7. Interruption Handling (Barge-in)
+- If ATD detects `turn_start` while audio is playing, the backend pauses or cancels active Thinker and TTS streams and clears the browser's playback queue.
+- Using the browser's reported `played_ms`, the backend trims the assistant's turn in conversation history to only what the caller actually heard (or resumes playback from the paused point if the interruption was brief).
 
-Open http://127.0.0.1:8080/ in **Chrome**, press **Start call** and allow the microphone. Use headphones.
+## Repository Layout
 
-- The real call streams Thinker text into one Qwen3-TTS WebSocket per reply. The call log records
-  `tts_mode=live` in the metrics event. Set `TTS_LIVE=0` to use sentence-based HTTP synthesis.
-  With the live English voice, synthesis starts once the first word boundary arrives.
-- Voice: Qwen3-TTS speaker `Ryan`, English. The Thinker starts each reply with one emotion tag
-  (`[neutral]`, `[happy]`, `[empathetic]`, …). The tag sets the TTS style for the whole reply.
-- Every call is logged to `backend/runs/session-*.jsonl` (turn events, segments, latency per reply).
-- Settings can be overridden with environment variables (`backend/config.py`): `THINKER_URL`, `TTS_URL`, `ATD_URL`,
-  `TTS_VOICE`, `TTS_LANGUAGE`, `THINKER_MAX_TOKENS`, `THINKER_TEMPERATURE`, `MAX_HISTORY_TURNS`, `MAX_HISTORY_AUDIO_S`.
-- Run `python -m pytest` in the activated environment to test with local fakes.
-
-## Evaluation Focus
-
-- Naturalness and accuracy in **English** and **Italian**
-- Sensitivity to **non-verbal cues** (tone, hesitation, background sounds)
-- Responsiveness of **turn-taking and barge-in** (interruption handling)
-- End-to-end **response latency**
+- `frontend/` — Browser UI and Web Audio API worklets for PCM capture and playback.
+- `backend/` — Real-time session orchestrator, prompt/tool management, and web research pipeline.
+- `modal/` — Modal deployment definitions, `faster-qwen3-tts` / live WebSocket TTS server, and Whisper STT endpoint.
+- `docs/` — Architecture notes, experiment logs, and design plans.
