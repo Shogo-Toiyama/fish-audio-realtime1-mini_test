@@ -52,7 +52,7 @@ Extend the patch already applied, `modal/patches/sglang-omni-fish-thinker-stream
 - Add an optional field `enable_thinking: bool | None` to `Completion`. When it is missing, use the server default.
 - Pass the request's value to the frontend's `apply_chat_template(..., enable_thinking=...)`. The check that the template ends with `</think>` when thinking is off must also use the request's value.
 - The engine's cut at `</think>` and `SpeakableTextStream(…, enable_thinking)` also use the request's value.
-- The server stays a single instance. The end of the template differs between thinking on and off, so measure how much of the prefix cache is shared between the two.
+- The server stays a single instance. The pinned checkpoint inserts an empty, closed thinking block when off and an open thinking block when on. Earlier assistant turns omit past reasoning. The pinned server configuration disables the radix cache and allows one running request, so measure actual first-audio latency and check whether an interruption decision waits behind pass 2 before changing either setting.
 - With thinking on, add the thinking to `max_tokens` (about 1000–2000; the model's limit is 2048).
 - To check: what the checkpoint's chat template inserts when thinking is off (an empty `<think></think>`?), and how the template treats earlier assistant turns.
 
@@ -80,9 +80,9 @@ Rejected alternatives:
 
 ## 3. Tool calls
 
-- **Server**: everything after `<tool_call>` is dropped today. Keep streaming the speakable text before the marker, and return the tool call's contents to the backend in the last chunk (or as a separate stream event). The request model has no `tools` field, so describe the tools in the system prompt first; add a field to the model only if needed.
+- **Server**: each request carries the backend's available `tools` definitions. The pinned checkpoint uses them in its native chat template. The response streams speakable text ahead of the marker and returns the completed Fish tool block in the separate `fish_tool_call` field.
 - **Preamble**: the prompt says "Before calling a tool, say in one sentence what you are about to do." The current patch already speaks the text before the marker, so one call is enough for the preamble.
-- **Running tools**: the backend runs the tools; a heavy background LLM call is treated as a tool too. The result goes back to the Thinker, which writes the answer. How to return results (a `tool` role message, or text in a user message) is decided after reading the checkpoint's template.
+- **Running tools**: register each tool's name, description, JSON Schema and handler in the backend. The registry verifies the name and arguments before execution. Submit the call and its result to the Thinker using the checkpoint's `tool` message format. The first version allows one tool execution per reply. A future multi-call loop can be managed in the backend using the same request and response fields.
 - **Ownership**: a running tool belongs to the call, not to a reply. `Session` holds it as a `Job`. A barge-in does not stop it (section 6).
 
 ```
@@ -236,11 +236,13 @@ ATD sends `eager` shortly before it confirms `turn_end`. Starting pass 1 at `eag
 | F | Eager drafts (section 7) | session.py | Not needed |
 
 - The local A0 and A implementation runs via `python -m backend.server --fake`. The fake Live TTS emits deterministic word-end marks. Run `python -m pytest` for the backend and `node --test frontend/tests/player-worklet.test.cjs` for pause, rewind and flush at the PCM level.
-- With an unmarked Live TTS stream, resume from the stop cursor and record a completed utterance after it has fully played. The production TTS mark producer and real-model validation are still pending.
+- With an unmarked Live TTS stream, resume from the stop cursor and record a completed utterance after it has fully played. The production TTS emits raw text-consumption marks when requested. Deploy the producer and calibrate those marks against real audio before using them as word boundaries.
 - A, E and F can be built against the local fakes (`backend/fakes.py`). With a fake Thinker that returns `[think]`, `[resume]` and tool calls, fake jobs with delays and progress events, and the fake ATD's `eager` events, even the timing can be tested.
-- Verify B and C together on Modal once they pass local tests. A0's production marks and D's web search ship in their own phases. List the affected services and snapshot work before the B/C deployment.
+- Batch B/C, D's generic Thinker tool transport and A0's raw TTS marks into the same Modal deployment window. Once those interfaces are deployed, tool definitions, execution and provider changes live in the backend. Use paired PCM and marks from the real TTS to calibrate the text-consumption lead before those marks drive word-level playback and history.
 
 ### Next phase: request-level thinking and two-pass replies (B/C)
+
+The backend, fake services and pinned Thinker patch can be exercised locally. Routing is on by default; `THINKER_TWO_PASS=0` turns it off. The real endpoint must run the updated patch.
 
 1. **Patch the pinned Thinker source.** Trace native chat request parsing, template construction, generation and output filtering. Resolve `enable_thinking` once per request and carry it through each stage. An omitted value inherits the server default. Check the actual checkpoint template with previous assistant turns and compare omitted, `false` and `true` on the same instance, in streaming and non-streaming mode. Test overlapping requests with different values and a thinking run that runs out of tokens before `</think>`.
 2. **Wire the backend against fakes.** Enable routing once the endpoint supports the request field. Keep pass 1 and interruption decisions explicitly thinking-off when using the patched server. Inspect the leading SSE text only until `[think]` is recognized or ruled out, then keep ordinary replies streaming through the current TTS path. Test split markers. On `[think]`, speak its short preamble and start pass 2 with thinking on. Give pass 2 the original context and the preamble already queued for speech. Queue the answer after the preamble on the same playback timeline. Keep usage and latency per request, and produce a short spoken fallback if pass 2 fails or yields no speakable text.

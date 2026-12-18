@@ -37,6 +37,12 @@ python -m backend.server
 
 To try the UI locally without calling Modal, run `python -m backend.server --fake` in the activated environment. This mode uses tones for speech and loudness for turn detection. The real models on Modal incur charges while their containers run and stop about five minutes after the last use.
 
+Two-pass replies are on by default: the first pass answers without thinking or hands off to a second pass that thinks. In fake mode, let the first response finish, then speak again to hear the fake preamble and answer. The real Thinker endpoint needs the request-level thinking patch. Set `THINKER_TWO_PASS=0` to send one plain pass without routing. `THINKER_REASONING_MAX_TOKENS` sets the second pass budget, which defaults to 1800.
+
+With the updated Thinker endpoint, set `BRAVE_SEARCH_API_KEY` in `backend/.env` to enable `web_search` on the local backend. A process environment value takes precedence. The backend owns tool registration, JSON Schema validation and execution. To add a tool, register its name, description, schema and async handler in the backend. The Thinker receives the available definitions with each request. Fake mode uses only injected test tools.
+
+Web research keeps search results for the current call. The Thinker can request a short search or ask `read_article` to inspect relevant pages and search again when the available evidence does not answer a follow-up. Set `ANTHROPIC_API_KEY` for Haiku to select sources, assess evidence and stream the research answer. Page extraction uses the backend's HTML parser. Article text and search results are held in memory for the session.
+
 Open http://127.0.0.1:8080/ in **Chrome**, press **Start call** and allow the microphone. Use headphones.
 
 - The real call streams Thinker text into one Qwen3-TTS WebSocket per reply. The call log records

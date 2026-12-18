@@ -43,11 +43,14 @@ async function loadConfig() {
 }
 
 // Each service is woken and shown on its own, so a slow cold start (Thinker, or a snapshot build) does not hide the others.
-function wake() {
+// Resolves to the names of the services that did not become ready (empty when all three answered).
+async function wake() {
   if (call.wakeAbort) call.wakeAbort.abort();
   call.wakeAbort = new AbortController();
   const { signal } = call.wakeAbort;
-  for (const name of ["atd", "thinker", "tts"]) wakeOne(name, signal);
+  const names = ["atd", "thinker", "tts"];
+  const ok = await Promise.all(names.map((name) => wakeOne(name, signal)));
+  return names.filter((_, i) => !ok[i]);
 }
 
 async function wakeOne(name, signal) {
@@ -60,13 +63,15 @@ async function wakeOne(name, signal) {
     const result = await (await fetch(`/api/wake/${name}`, { method: "POST", signal })).json();
     if (!result.ok) throw new Error(result.error);
     service(name, "ok", `ready (answered after ${result.seconds[name]} s)`);
+    return true;
   } catch (err) {
     if (err.name === "AbortError") {
       service(name, "", "–");
-      return;
+      return false;
     }
     service(name, "bad", "not reachable");
     logLine(`${name} wake failed: ${err.message}`, "error");
+    return false;
   } finally {
     clearInterval(timer);
   }
@@ -129,6 +134,7 @@ function onEvent(ev) {
       logLine("call started");
       break;
     case "tick":
+    case "tts_mark":
       break;
     case "prompt":
       prompt.applied = prompt.sent;
@@ -147,6 +153,7 @@ function onEvent(ev) {
       break;
     case "reply_start": {
       if (youTurn) youTurn.querySelector(".body").textContent = `${ev.caller_audio_s} s of audio sent to the Thinker`;
+      const lastYouTurn = youTurn;
       youTurn = null;
       const el = addTurn("agent", `Agent · reply ${ev.reply}`);
       const waiting = document.createElement("div");
@@ -155,7 +162,7 @@ function onEvent(ev) {
       const t0 = performance.now();
       const tick = () => { waiting.textContent = `waiting for the Thinker… ${Math.round((performance.now() - t0) / 1000)} s`; };
       tick();
-      replies.set(ev.reply, { el, waiting, timer: setInterval(tick, 1000) });
+      replies.set(ev.reply, { el, waiting, timer: setInterval(tick, 1000), you: lastYouTurn });
       break;
     }
     case "segment":
@@ -166,14 +173,26 @@ function onEvent(ev) {
       if (!reply || reply.interrupted) break;
       stopWaiting(reply);
       if (!reply.text) {
-        const emotion = document.createElement("span");
-        emotion.className = "emo";
-        emotion.textContent = ev.emotion;
+        const body = reply.el.querySelector(".body");
+        if (ev.emotion && ev.emotion !== "neutral") {
+          const emotion = document.createElement("span");
+          emotion.className = "emo";
+          emotion.textContent = ev.emotion;
+          body.append(emotion);
+        }
         reply.text = document.createElement("span");
-        reply.el.querySelector(".body").append(emotion, reply.text);
+        body.append(reply.text);
       }
       reply.text.textContent = ev.text;
       $("transcript").scrollTop = $("transcript").scrollHeight;
+      break;
+    }
+    case "caller_text": {
+      // Whisper transcript of the caller turn, arriving after the reply was synthesized.
+      if (!ev.text) break;
+      const you = replies.get(ev.reply)?.you;
+      if (you) you.querySelector(".body").textContent = ev.text;
+      logLine(`you (reply ${ev.reply}): ${ev.text}`);
       break;
     }
     case "pause":
@@ -213,8 +232,11 @@ function onEvent(ev) {
       const parts = [];
       if (ev.first_text_ms !== undefined) parts.push(`first text ${ev.first_text_ms} ms`);
       if (ev.first_audio_ms !== undefined) parts.push(`first audio ${ev.first_audio_ms} ms`);
+      if (ev.tool_answer_first_audio_ms !== undefined) parts.push(`research answer ${ev.tool_answer_first_audio_ms} ms`);
       parts.push(`done ${ev.total_ms} ms`, `agent audio ${ev.agent_audio_s} s`);
       if (ev.usage) parts.push(`tokens ${ev.usage.prompt_tokens}+${ev.usage.completion_tokens}`);
+      if (ev.thinking_ms !== undefined) parts.push(`thinking ${ev.thinking_ms} ms`);
+      if (ev.thinking_usage) parts.push(`thinking pass tokens ${ev.thinking_usage.prompt_tokens}+${ev.thinking_usage.completion_tokens}`);
       const line = document.createElement("div");
       line.className = "metrics";
       line.textContent = `after turn end: ${parts.join(" · ")}`;
@@ -222,11 +244,53 @@ function onEvent(ev) {
       if (!call.playbackPaused) setState("listening");
       break;
     }
+    case "sources": {
+      const reply = replies.get(ev.reply);
+      if (!reply) break;
+      const sources = document.createElement("ul");
+      for (const item of ev.items) {
+        let url;
+        try {
+          url = new URL(item.url);
+        } catch {
+          continue;
+        }
+        if (!["http:", "https:"].includes(url.protocol)) continue;
+        const link = document.createElement("a");
+        link.href = url.href;
+        link.textContent = item.title || url.hostname;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        const row = document.createElement("li");
+        row.append(link);
+        sources.append(row);
+      }
+      if (sources.childElementCount) reply.el.append(sources);
+      break;
+    }
+    case "thinking_playback": {
+      const reply = replies.get(ev.reply);
+      if (!reply) break;
+      const line = document.createElement("div");
+      line.className = "metrics";
+      line.textContent = `preamble played at ${ev.preamble_playback_ms} ms · answer at ${ev.answer_playback_ms} ms · gap ${ev.answer_gap_ms} ms`;
+      reply.el.append(line);
+      break;
+    }
     case "error": {
       logLine(`error (${ev.where}): ${ev.message}`, "error");
       const el = addTurn("agent", "Error");
       el.querySelector(".body").textContent = ev.message;
       el.querySelector(".body").className = "body error";
+      break;
+    }
+    case "activity": {
+      // Until the activity view exists, show only tool and research steps, one line each.
+      if (!["tool", "plan", "search", "brief", "select_articles", "fetch_article", "assess_evidence"].includes(ev.kind)) break;
+      if (!["start", "end", "error", "fallback", "retry"].includes(ev.phase)) break;
+      const took = ev.elapsed_ms !== undefined ? ` (${ev.elapsed_ms} ms)` : "";
+      const detail = ev.detail ? ` ${JSON.stringify(ev.detail)}` : "";
+      logLine(`reply ${ev.reply ?? "-"} · ${ev.kind} ${ev.phase}${took}${detail}`, ev.phase === "error" ? "error" : undefined);
       break;
     }
     default:
@@ -296,12 +360,29 @@ $("resetPrompt").onclick = () => {
   markPrompt();
 };
 
+function resetTranscriptState() {
+  for (const reply of replies.values()) stopWaiting(reply);
+  replies.clear();
+  youTurn = null;
+}
+
 async function connect() {
   $("connect").disabled = true;
+  resetTranscriptState();
+  $("transcript").replaceChildren();
   try {
     const config = await loadConfig();
     if (config.fake) for (const name of ["atd", "thinker", "tts"]) service(name, "ok", "fake");
-    else wake(); // runs in the background; the call does not wait for it
+    else {
+      // The microphone and the call start only once all three services answer.
+      setState("waking services…");
+      $("hangup").disabled = false; // lets the caller give up while waiting
+      const attempt = call.attempt = (call.attempt || 0) + 1;
+      const failed = await wake();
+      if (attempt !== call.attempt || call.hangingUp || !call.wakeAbort) return; // hung up meanwhile
+      if (failed.length) throw new Error(`not ready: ${failed.join(", ")}`);
+      logLine("all services ready, starting the call");
+    }
     await startAudio();
     setState("connecting");
     const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
@@ -326,10 +407,12 @@ async function hangup() {
   call.hangingUp = true;
   $("hangup").disabled = true;
   call.ready = false;
+  call.attempt = (call.attempt || 0) + 1;
   if (call.wakeAbort) { call.wakeAbort.abort(); call.wakeAbort = null; }
   if (call.ws) { const ws = call.ws; call.ws = null; ws.onclose = null; ws.close(); }
   prompt.applied = null;
   markPrompt();
+  resetTranscriptState();
   if (call.stream) call.stream.getTracks().forEach((t) => t.stop());
   for (const ctx of [call.micCtx, call.playerCtx]) if (ctx) await ctx.close().catch(() => {});
   Object.assign(call, { micCtx: null, playerCtx: null, stream: null, capture: null, player: null });
@@ -342,7 +425,12 @@ async function hangup() {
     if (!res.fake) {
       for (const name of ["atd", "thinker", "tts"]) service(name, "", "–");
       const count = Array.isArray(res.stopped) ? res.stopped.length : 0;
-      logLine(`stopped ${count} Modal container(s)`);
+      if (res.skipped) {
+        logLine(`containers left running: still starting (${res.not_ready.join(", ")}), `
+          + "so their snapshots are not cut off; Modal stops them after 5 min idle");
+      } else {
+        logLine(`stopped ${count} Modal container(s)`);
+      }
     }
   } catch (err) {
     logLine(`hangup container stop failed: ${err.message}`, "error");
