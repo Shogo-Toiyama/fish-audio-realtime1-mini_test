@@ -13,6 +13,18 @@ _MODAL = "https://kotagawa-senninn--fish-rt1-{service}-{service}server-serve.us-
 # The Thinker stays on the original three-service app until its own app is deployed (with the cache work).
 _MODAL_ORIGINAL = "https://kotagawa-senninn--fish-realtime1-mini-test-{name}-serve.us-east.modal.run"
 
+TTS_VOICES = {
+    "Aiden": "English",
+    "Ryan": "English",
+    "Vivian": "Chinese",
+    "Serena": "Chinese",
+    "Uncle_Fu": "Chinese",
+    "Dylan": "Chinese (Beijing)",
+    "Eric": "Chinese (Sichuan)",
+    "Ono_Anna": "Japanese",
+    "Sohee": "Korean",
+}
+
 
 def _env(name: str, default: str) -> str:
     return os.environ.get(name, default)
@@ -56,7 +68,7 @@ class Settings:
     # 10 characters per second instead of 14-16. Set TTS_PACE="" to send no pace instruction.
     tts_pace: str = _env("TTS_PACE", "Speak at a brisk, lively conversational pace with short pauses")
     greet_on_start: bool = field(default_factory=lambda: _env("GREET_ON_START", "1") != "0")
-    tts_voice: str = _env("TTS_VOICE", "Ryan")
+    tts_voice: str = _env("TTS_VOICE", "Aiden")
     tts_language: str = _env("TTS_LANGUAGE", "English")
     tts_chunk_size: int = 8  # ~0.67 s of audio per streamed chunk (see docs: TTS benchmark)
 

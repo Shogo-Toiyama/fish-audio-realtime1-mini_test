@@ -19,7 +19,7 @@ import aiohttp
 from .activity import NULL, Activity, ActivityLog
 from .audio import AGENT_RATE, CALLER_RATE, CallerAudio, wav_base64
 from .clients import ServiceError, Speech, Thinker, Transcriber, TurnDetector
-from .config import Settings
+from .config import Settings, TTS_VOICES
 from .prompts import DEFAULT_PERSONA, GREETINGS, MAX_PERSONA_CHARS, THINK_MARKER, THINK_ROUTING_RULE, system_prompt
 from .speech import DEFAULT_EMOTION, EMOTIONS, LiveText, Segment, SegmentBuilder
 from .research import Researcher, today_text
@@ -162,6 +162,7 @@ class Reply:
     number: int
     turn: Turn
     turn_end_wall: float
+    voice: str
     task: asyncio.Task | None = None
     spoken: list[Spoken] = field(default_factory=list)
     metrics: dict = field(default_factory=dict)
@@ -228,8 +229,10 @@ class Session:
         output: Output,
         detector_factory: Callable[[], Awaitable[TurnDetector]] | None = None,
         tools: ToolRegistry | None = None,
+        voice: str | None = None,
     ) -> None:
         self.settings, self.http, self.output = settings, http, output
+        self.voice = voice or settings.tts_voice
         self.activities = ActivityLog(output.event)
         self.speech = Speech(http, settings)
         self.stt = Transcriber(http, settings)
@@ -340,6 +343,14 @@ class Session:
         self.system_prompt = system_prompt(persona)
         await self.output.event({"type": "prompt", "persona": persona or DEFAULT_PERSONA,
                                  "chars": len(self.system_prompt)})
+
+    async def set_voice(self, voice: str) -> None:
+        """Select the speaker for subsequent replies in this session."""
+        if not isinstance(voice, str) or voice not in TTS_VOICES:
+            await self.output.event({"type": "error", "where": "voice", "message": "Unsupported voice"})
+            return
+        self.voice = voice
+        await self.output.event({"type": "voice", "voice": voice})
 
     async def push_audio(self, pcm: bytes) -> None:
         """Caller audio: 16 kHz mono PCM16, in order, without gaps."""
@@ -710,7 +721,7 @@ class Session:
         self.replies += 1
         turn = Turn(pcm)
         self.history.append(turn)
-        reply = Reply(self.replies, turn, turn_end_wall, heard_ms=self.played_ms)
+        reply = Reply(self.replies, turn, turn_end_wall, voice=self.voice, heard_ms=self.played_ms)
         reply.activity = self.activities.new("reply", reply=reply.number)
         reply.metrics.update(reply=reply.number, caller_audio_s=round(len(pcm) / 2 / CALLER_RATE, 2))
         self.reply = self.last_reply = reply
@@ -762,7 +773,7 @@ class Session:
             if text and (configured or text.strip()):
                 if not configured:
                     instructions = self._tts_instructions(EMOTIONS.get(cleaner.emotion))
-                    await ws.send_json({"voice": self.settings.tts_voice, "language": self.settings.tts_language,
+                    await ws.send_json({"voice": reply.voice, "language": self.settings.tts_language,
                                         "instructions": instructions,
                                         "chunk_size": self.settings.tts_chunk_size, "alignment_marks": True})
                     configured = True
@@ -781,7 +792,7 @@ class Session:
             await forward("", True)
             await reply.tts_activity.emit("text_end", chars=len(spoken.segment.text))
             if not configured:
-                await ws.send_json({"voice": self.settings.tts_voice, "language": self.settings.tts_language})
+                await ws.send_json({"voice": reply.voice, "language": self.settings.tts_language})
             await ws.send_json({"type": "end"})
 
         async def receive():
@@ -842,7 +853,7 @@ class Session:
         await self.output.event({"type": "reply_start", "reply": reply.number,
                                  "caller_audio_s": reply.metrics["caller_audio_s"]})
         await reply.activity.emit("start", source="saved" if source is not None and thinker is None else "thinker",
-                                  caller_audio_s=reply.metrics["caller_audio_s"])
+                                   caller_audio_s=reply.metrics["caller_audio_s"], voice=reply.voice)
         self._prepare_tts(reply)  # the handshake (~0.5 s) overlaps the Thinker's first token
         if source is None:
             for job in self.jobs:
@@ -1350,7 +1361,7 @@ class Session:
                 request = activity.child("tts_request")
                 instructions = self._tts_instructions(segment.instructions)
                 async with request.span(chars=len(segment.text), emotion=segment.emotion):
-                    async for pcm in self.speech.stream(segment.text, instructions):
+                    async for pcm in self.speech.stream(segment.text, instructions, voice=reply.voice):
                         await request.once("first_audio")
                         await self._send_audio(reply, spoken, pcm, phase)
                 spoken.complete = spoken.end_ms is not None

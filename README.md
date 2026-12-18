@@ -18,7 +18,7 @@ The live application runs across three layers:
 | :--- | :--- | :--- | :--- |
 | **Audio Reasoning & Tool Calling** | [`fishaudio/realtime1-mini-thinker`](https://huggingface.co/fishaudio/realtime1-mini-thinker) | `SGLang-Omni` on `1× H200` | 35B MoE (3B active) model that takes raw audio directly and outputs spoken text, `[think]` handoffs, or `<tool_call>` blocks. |
 | **Turn Detection** | [`fishaudio/realtime1-mini-atd`](https://huggingface.co/fishaudio/realtime1-mini-atd) | `atd_server` on `1× L4` (GPU Snapshot) | 4.86B streaming detector evaluating 16 kHz audio and playback state every 320 ms to classify turn events (`turn_start`, `eager`, `resumed`, `turn_end`, `backchannel`, etc.). |
-| **Speech Synthesis (TTS)** | [`Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) | `faster-qwen3-tts` (CUDA Graphs, single-process ASGI) on `1× L4` (GPU Snapshot) | Apache 2.0 streaming TTS generating 24 kHz PCM16 audio over WebSocket (`live_tts.py`) using speaker `Ryan` and a brisk conversational pace instruction. |
+| **Speech Synthesis (TTS)** | [`Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice`](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) | `faster-qwen3-tts` (CUDA Graphs, single-process ASGI) on `1× L4` (GPU Snapshot) | Apache 2.0 streaming TTS generating 24 kHz PCM16 audio over WebSocket (`live_tts.py`) using speaker `Aiden` by default and a brisk conversational pace instruction. |
 | **History Transcription (STT)** | Whisper (`modal/stt.py`) | Co-located on `TTSServer` (`1× L4`) | Transcribes completed caller turns so older turns can be stored as compact text instead of re-uploading raw audio on every turn. |
 | **Web Research** | Brave Search + External LLMs (`backend/research.py`, `backend/article.py`) | Backend-orchestrated | Plans search queries (`claude-haiku-5-5` / `gemini-3.1-flash-lite`), fetches web pages, extracts article text, and streams evidence-grounded spoken answers (`claude-haiku-5-5`). |
 
@@ -49,6 +49,7 @@ The live application runs across three layers:
 ### 6. Live Streaming TTS
 - Thinker's text deltas are streamed into one persistent `TTSServer` WebSocket per reply (`live_tts.py`).
 - Synthesis begins as soon as the first word boundary arrives, streaming 24 kHz PCM16 audio chunks back to the browser's playback AudioWorklet.
+- Aiden is the default speaker. Select a different voice in the side panel before or during a call; the choice applies from the next reply and is saved in the browser.
 
 ### 7. Interruption Handling (Barge-in)
 - If ATD detects `turn_start` while audio is playing, the backend pauses or cancels active Thinker and TTS streams and clears the browser's playback queue.

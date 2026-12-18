@@ -194,10 +194,10 @@ class Speech:
         """Codec frames (12/s) allowed for ``text``: about twice a slow reading, so a runaway stops early."""
         return int(12 * (2.0 + len(text) / 6.0))
 
-    async def stream(self, text: str, instructions: str | None) -> AsyncIterator[bytes]:
+    async def stream(self, text: str, instructions: str | None, *, voice: str | None = None) -> AsyncIterator[bytes]:
         body = {
             "input": text,
-            "voice": self.settings.tts_voice,
+            "voice": voice or self.settings.tts_voice,
             "language": self.settings.tts_language,
             "instructions": instructions,
             "response_format": "pcm",

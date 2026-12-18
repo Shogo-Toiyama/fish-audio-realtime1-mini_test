@@ -11,6 +11,7 @@ from collections import deque
 
 import aiohttp
 import numpy as np
+import pytest
 from aiohttp import web
 
 from backend.clients import stop_modal_containers
@@ -101,7 +102,8 @@ class Browser:
 
 async def call(
     scenario, tmp_path, state: FakeState | None = None, *, live: bool = False, two_pass: bool = False,
-    tools_factory=None, greet: bool = False, emotions: bool = False, warmup: bool = False, **overrides,
+    tools_factory=None, greet: bool = False, emotions: bool = False, warmup: bool = False,
+    initial_voice: str | None = None, **overrides,
 ) -> FakeState:
     state = state or FakeState()
     runners, urls = await start_fakes(state, ports=(0, 0, 0))
@@ -115,7 +117,10 @@ async def call(
     port = site._server.sockets[0].getsockname()[1]
     try:
         async with aiohttp.ClientSession() as http:
-            async with http.ws_connect(f"http://127.0.0.1:{port}/ws") as ws:
+            url = f"http://127.0.0.1:{port}/ws"
+            if initial_voice:
+                url += f"?voice={initial_voice}"
+            async with http.ws_connect(url) as ws:
                 browser = Browser(ws)
                 await browser.wait_for("ready")
                 await scenario(browser)
@@ -149,7 +154,7 @@ def test_one_turn(tmp_path):
     assert 1.2 <= seconds <= 2.4  # the turn plus its lead, not the silence before it
     first, second = state.tts_requests
     assert first["instructions"] and first["instructions"] == second["instructions"]
-    assert all(r["voice"] == "Ryan" and r["max_new_tokens"] > 0 for r in state.tts_requests)
+    assert all(r["voice"] == "Aiden" and r["max_new_tokens"] > 0 for r in state.tts_requests)
     assert True in state.playing_messages and state.playing_messages[-1] is False
 
 
@@ -412,7 +417,7 @@ def test_live_tts_receives_text_before_sentence_end(tmp_path, monkeypatch):
     state = asyncio.run(call(scenario, tmp_path, live=True))
     (request,) = requests
     config, pieces = request
-    assert config["voice"] == "Ryan" and config["instructions"] == PACE
+    assert config["voice"] == "Aiden" and config["instructions"] == PACE
     assert "".join(pieces).split() == "Hi there, it's great to hear from you! What can I do for you today?".split()
     assert not state.tts_requests
 
@@ -438,6 +443,28 @@ def test_prompt_presets_and_switch(tmp_path):
     assert second.startswith("You are a pirate tutor.\n\n" + OUTPUT_RULES + "\n\n")
     assert "Today is " in first and "cannot browse the web" in first  # the fake app has no tools
     assert PRESETS[0]["id"] == "expert" and PRESETS[0]["persona"] == DEFAULT_PERSONA
+
+
+@pytest.mark.parametrize("live", [False, True])
+def test_voice_selection_applies_to_greeting_and_subsequent_replies(tmp_path, live):
+    state = FakeState(tts_speed=8)
+    requests = state.tts_live_configs if live else state.tts_requests
+
+    async def scenario(b):
+        assert (await b.wait_for("ready"))["voice"] == "Ryan"
+        await b.wait_for("segment", reply=1)  # the greeting has already started
+        await b.ws.send_json({"type": "voice", "voice": "Aiden"})
+        await b.wait_for("voice", voice="Aiden")
+        await b.ws.send_json({"type": "voice", "voice": "invalid"})
+        await b.wait_for("error", where="voice")
+        await b.wait_for("metrics", reply=1)
+        assert requests and all(r["voice"] == "Ryan" for r in requests)
+        previous_count = len(requests)
+        await b.say(speech(1.0) + silence(1.0))
+        await b.wait_for("metrics", reply=2)
+        assert requests[previous_count:] and all(r["voice"] == "Aiden" for r in requests[previous_count:])
+
+    asyncio.run(call(scenario, tmp_path, state, live=live, greet=True, initial_voice="Ryan"))
 
 
 def test_prompts_endpoint(tmp_path):

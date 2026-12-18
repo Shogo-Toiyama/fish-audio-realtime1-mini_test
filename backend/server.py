@@ -8,6 +8,7 @@ WebSocket ``/ws`` protocol
                      text:   {"type": "played", "samples": <playback cursor>}
                              {"type": "paused", "id": <pause id>, "samples": <stop cursor>}
                              {"type": "prompt", "persona": <system prompt persona>} (applies from the next reply)
+                             {"type": "voice", "voice": <speaker name>} (applies from the next reply)
   server -> browser  binary: agent audio, 24 kHz mono PCM16, to be queued for playback
                      text:   pause, resume and flush playback commands and events: tick, turn, reply_start,
                              segment, transcript, barge_in, metrics, thinking_playback, prompt, error, ready
@@ -29,7 +30,7 @@ from aiohttp import WSMsgType, web
 
 from .audio import AGENT_RATE
 from .clients import SERVICE_HEALTH, stop_modal_containers, wake_one, wake_up
-from .config import Settings
+from .config import Settings, TTS_VOICES
 from .prompts import MAX_PERSONA_CHARS, OUTPUT_RULES, PRESETS
 from .session import Session
 from .tools import ToolRegistry
@@ -140,6 +141,7 @@ async def config(request: web.Request) -> web.Response:
     plan_model = settings.research_plan_model if planner == "gemini" else settings.research_model if planner == "anthropic" else "No model"
     research_model = settings.research_model if settings.anthropic_api_key else "No model configured"
     return web.json_response({"fake": request.app["fake"], "voice": settings.tts_voice,
+                              "voices": [{"name": name, "language": language} for name, language in TTS_VOICES.items()],
                               "language": settings.tts_language, "scene_models": {
                                   "atd": "Realtime1-Mini ATD", "thinker": settings.thinker_model.rsplit("/", 1)[-1],
                                   "tts": "Qwen3-TTS 1.7B", "stt": "Whisper large-v3-turbo",
@@ -200,6 +202,9 @@ async def hangup(request: web.Request) -> web.Response:
 
 
 async def websocket(request: web.Request) -> web.WebSocketResponse:
+    voice = request.query.get("voice")
+    if voice is not None and voice not in TTS_VOICES:
+        raise web.HTTPBadRequest(text="Unsupported voice")
     ws = web.WebSocketResponse(heartbeat=20, max_msg_size=1 << 22)
     await ws.prepare(request)
     runs: Path = request.app["runs"]
@@ -207,7 +212,7 @@ async def websocket(request: web.Request) -> web.WebSocketResponse:
     output = WebSocketOutput(ws, runs / f"session-{time.strftime('%Y%m%d-%H%M%S')}.jsonl")
     tools_factory = request.app["tools_factory"]
     tools = tools_factory(request.app["http"]) if tools_factory else (ToolRegistry([]) if request.app["fake"] else None)
-    session = Session(request.app["settings"], request.app["http"], output, tools=tools)
+    session = Session(request.app["settings"], request.app["http"], output, tools=tools, voice=voice)
     entry = (ws, session)
     request.app["active_sessions"].add(entry)
     try:
@@ -219,7 +224,7 @@ async def websocket(request: web.Request) -> web.WebSocketResponse:
         output.close()
         return ws
     request.app["ready_services"].add("atd")  # the turn-detection WebSocket opened, so the ATD is up
-    await output.event({"type": "ready"})
+    await output.event({"type": "ready", "voice": session.voice})
     if request.app["settings"].greet_on_start:
         session.greet()
     try:
@@ -237,6 +242,8 @@ async def websocket(request: web.Request) -> web.WebSocketResponse:
                         await session.paused(data["id"], data["samples"])
                 elif data.get("type") == "prompt":
                     await session.set_persona(data.get("persona", ""))
+                elif data.get("type") == "voice":
+                    await session.set_voice(data.get("voice"))
             elif message.type == WSMsgType.ERROR:
                 break
     finally:

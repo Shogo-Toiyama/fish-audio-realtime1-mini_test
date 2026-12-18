@@ -27,13 +27,14 @@ import numpy as np
 from aiohttp import WSMsgType, web
 
 from .prompts import THINK_ROUTING_RULE
+from .config import TTS_VOICES
 
 CHUNK_MS = 320
 CHUNK_SAMPLES = 16000 * CHUNK_MS // 1000
 THINKER_FIELDS = {"model", "messages", "stream", "max_tokens", "temperature", "enable_thinking", "tools"}
 TTS_FIELDS = {"model", "input", "voice", "language", "instructions", "response_format", "stream", "chunk_size",
               "temperature", "top_k", "top_p", "repetition_penalty", "max_new_tokens"}
-SPEAKERS = {"serena", "vivian", "uncle_fu", "ryan", "aiden", "ono_anna", "sohee", "eric", "dylan"}
+SPEAKERS = {name.lower() for name in TTS_VOICES}
 REPLIES = [
     "[happy] Hi there, it's great to hear from you! [neutral] What can I do for you today?",
     "[empathetic] That sounds really hard, and I'm sorry you're going through it. [calm] Take a breath, "
@@ -49,6 +50,7 @@ EMOTION_PITCH = {"happy": 330.0, "excited": 392.0, "sad": 196.0, "empathetic": 2
 class FakeState:
     thinker_requests: list[dict] = field(default_factory=list)
     tts_requests: list[dict] = field(default_factory=list)
+    tts_live_configs: list[dict] = field(default_factory=list)
     stt_requests: list[dict] = field(default_factory=list)
     decision_replies: deque[str] = field(default_factory=deque)
     decision_delay_s: float = 0.0
@@ -316,7 +318,11 @@ async def live_speech(request: web.Request) -> web.StreamResponse:
     t = np.arange(FAKE_WORD_SAMPLES) / 24000
     pcm = (0.2 * np.sin(2 * np.pi * 262 * t) * np.sin(np.pi * t / 0.2) * 32767).astype("<i2").tobytes()
     try:
-        await ws.receive_json()  # voice configuration
+        config = await ws.receive_json()
+        state.tts_live_configs.append(config)
+        if str(config.get("voice", "")).lower() not in SPEAKERS:
+            await ws.send_json({"type": "error", "message": "Unsupported voice"})
+            return ws
         async for message in ws:
             msg = message.json()
             ended = msg["type"] == "end"

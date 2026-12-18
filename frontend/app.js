@@ -160,6 +160,14 @@ function releaseScreen() {
 
 async function loadConfig() {
   const config = await (await fetch("/api/config")).json();
+  const voices = config.voices || [];
+  const voiceSelect = $("voice");
+  voiceSelect.replaceChildren(...voices.map(voice => new Option(`${voice.name} · ${voice.language}`, voice.name)));
+  const savedVoice = localStorage.getItem("ttsVoice") || config.voice;
+  const selected = voices.find(voice => voice.name.toLowerCase() === savedVoice?.toLowerCase())
+    || voices.find(voice => voice.name === config.voice) || voices[0];
+  if (selected) voiceSelect.value = selected.name;
+  voiceSelect.disabled = !selected;
   for (const el of document.querySelectorAll("[data-model]")) {
     const name = el.dataset.model;
     el.textContent = config.fake && ["atd", "thinker", "tts", "stt"].includes(name)
@@ -172,6 +180,12 @@ async function loadConfig() {
     : "Start call wakes the Modal services. Hang up stops their containers immediately.";
   return config;
 }
+
+$("voice").onchange = () => {
+  const voice = $("voice").value;
+  localStorage.setItem("ttsVoice", voice);
+  if (call.ws?.readyState === WebSocket.OPEN) call.ws.send(JSON.stringify({ type: "voice", voice }));
+};
 
 // Each service is woken and shown on its own, so a slow cold start (Thinker, or a snapshot build) does not hide the others.
 // Resolves to the names of the services that did not become ready (empty when all three answered).
@@ -295,6 +309,9 @@ function onEvent(ev) {
       prompt.applied = prompt.sent;
       logLine(`system prompt applied (${ev.chars} characters with the output rules)`);
       markPrompt();
+      break;
+    case "voice":
+      logLine(`voice set to ${ev.voice} for the next reply`);
       break;
     case "turn":
       logLine(`${ev.event}${ev.how ? ` (${ev.how})` : ""}${ev.trigger ? ` (${ev.trigger})` : ""} @ ${ev.end_ms} ms`);
@@ -565,14 +582,21 @@ async function connect() {
     }
     await startAudio();
     setState("connecting");
-    const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
+    const url = new URL(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
+    const initialVoice = $("voice").value;
+    if (initialVoice) url.searchParams.set("voice", initialVoice);
+    const ws = new WebSocket(url);
     ws.binaryType = "arraybuffer";
     call.ws = ws;
     ws.onmessage = (event) => {
       if (event.data instanceof ArrayBuffer) playAgent(event.data);
       else onEvent(JSON.parse(event.data));
     };
-    ws.onopen = () => sendPrompt();
+    ws.onopen = () => {
+      sendPrompt();
+      const voice = $("voice").value;
+      if (voice && voice !== initialVoice) ws.send(JSON.stringify({ type: "voice", voice }));
+    };
     ws.onclose = () => { logLine("call ended"); hangup(); };
     ws.onerror = () => logLine("WebSocket error", "error");
     $("hangup").disabled = false;
