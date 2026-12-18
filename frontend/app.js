@@ -2,11 +2,98 @@
 "use strict";
 
 const $ = (id) => document.getElementById(id);
-const call = { ws: null, micCtx: null, playerCtx: null, stream: null, capture: null, player: null, ready: false, playbackPaused: false, wakeAbort: null, hangingUp: false };
+const call = { muted: false, ws: null, micCtx: null, playerCtx: null, stream: null, capture: null, player: null, ready: false, playbackPaused: false, wakeAbort: null, hangingUp: false };
 const replies = new Map();
 let youTurn = null;
 
-function setState(text) { $("state").textContent = text; }
+// Call phases: the header badge, the orb colour and the orb label all follow these.
+const PHASE_LABELS = {
+  idle: "idle", waking: "waking services…", connecting: "connecting", listening: "listening",
+  you: "you are speaking", thinking: "agent is thinking", agent: "agent is speaking", stopping: "stopping containers…",
+};
+function setState(phase) {
+  call.phase = phase;
+  $("state").textContent = PHASE_LABELS[phase];
+  Orb.setPhase(phase);
+  setDock(phase);
+}
+
+// ---------------------------------------------------------------- call dock (phone-style controls)
+const DOCK_MODE = { idle: "idle", waking: "calling", connecting: "calling", listening: "active", you: "active", thinking: "active", agent: "active", stopping: "ending" };
+const DOCK_TEXT = { idle: "Ready to call", waking: "Calling… waking the AI services", connecting: "Connecting…", stopping: "Ending call…" };
+const dock = { timer: null, startedAt: 0 };
+
+function setDock(phase) {
+  const mode = DOCK_MODE[phase];
+  $("callbar").dataset.call = mode;
+  $("connectWrap").hidden = mode !== "idle";
+  $("hangupWrap").hidden = mode === "idle";
+  $("muteWrap").hidden = mode === "idle";
+  $("mute").disabled = mode !== "active";
+  $("hangupLabel").textContent = mode === "calling" ? "Cancel" : mode === "ending" ? "Ending…" : "End";
+  $("callStatus").textContent = DOCK_TEXT[phase] ?? PHASE_LABELS[phase];
+  if (mode === "active") {
+    if (!dock.timer) {
+      dock.startedAt = Date.now();
+      dock.timer = setInterval(tickTimer, 1000);
+    }
+    tickTimer();
+  } else if (dock.timer && mode !== "calling") {
+    stopTimer();
+  }
+  $("callTimer").hidden = mode !== "active";
+  // The start-up panel stays up while services wake, and after a failure until it is dismissed.
+  if (phase === "connecting" && boot.real && !boot.error) $("bootTitle").textContent = "All services ready, connecting…";
+  $("boot").hidden = !(phase === "waking" || (phase === "connecting" && boot.real) || boot.fakeHold || boot.error);
+}
+function tickTimer() {
+  const s = Math.floor((Date.now() - dock.startedAt) / 1000);
+  $("callTimer").textContent = `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+}
+function stopTimer() { clearInterval(dock.timer); dock.timer = null; }
+
+function setMuted(muted) {
+  call.muted = muted;
+  SceneView.mute(muted);
+  call.stream?.getAudioTracks().forEach((track) => { track.enabled = !muted; });
+  $("mute").setAttribute("aria-pressed", String(muted));
+  $("mute").setAttribute("aria-label", muted ? "Unmute microphone" : "Mute microphone");
+  $("muteLabel").textContent = muted ? "Unmute" : "Mute";
+}
+$("mute").onclick = () => setMuted(!call.muted);
+
+// ---------------------------------------------------------------- start-up panel (which services are ready)
+const boot = { error: null, real: false, fakeHold: false, fakeTimer: null };
+const BOOT_NAMES = ["atd", "thinker", "tts"];
+
+function bootRow(name, status, text) {
+  const row = $(`boot-${name}`);
+  row.className = status;
+  row.querySelector(".dot").className = `dot ${status}`;
+  row.querySelector(".boot-text").textContent = text;
+  const ready = BOOT_NAMES.filter((n) => $(`boot-${n}`).classList.contains("ok")).length;
+  $("bootSummary").textContent = `${ready} of ${BOOT_NAMES.length} ready`;
+}
+function resetBoot() {
+  clearTimeout(boot.fakeTimer);
+  boot.fakeTimer = null;
+  boot.fakeHold = false;
+  boot.error = null;
+  boot.real = false;
+  $("bootTitle").textContent = "Starting the call…";
+  $("bootError").hidden = true;
+  $("bootDismiss").hidden = true;
+  for (const name of BOOT_NAMES) bootRow(name, "", "–");
+}
+function showBootError(message) {
+  boot.error = message;
+  $("bootTitle").textContent = "Couldn't start the call";
+  $("bootError").textContent = message;
+  $("bootError").hidden = false;
+  $("bootDismiss").hidden = false;
+  $("boot").hidden = false;
+}
+$("bootDismiss").onclick = () => { boot.error = null; $("boot").hidden = true; };
 
 function logLine(text, cls) {
   const line = document.createElement("div");
@@ -21,6 +108,7 @@ function service(name, status, text) {
 }
 
 function addTurn(kind, label) {
+  $("transcript").querySelector(".transcript-empty")?.remove();
   const el = document.createElement("div");
   el.className = `turn ${kind}`;
   el.innerHTML = `<div class="who"></div><div class="body"></div>`;
@@ -32,8 +120,51 @@ function addTurn(kind, label) {
 
 function level(el, rms) { el.style.width = `${Math.min(100, Math.sqrt(rms) * 220)}%`; }
 
+// One animation frame loop while a call is up: the mic level comes from the capture worklet,
+// the agent level from an analyser on what is actually being played (so it follows pauses and barge-in).
+const meter = { raf: 0, mic: 0, buf: null };
+function meterTick() {
+  meter.raf = 0;
+  if (!call.player) return;
+  let agent = 0;
+  if (call.analyser) {
+    call.analyser.getFloatTimeDomainData(meter.buf);
+    let sum = 0;
+    for (const v of meter.buf) sum += v * v;
+    agent = Math.sqrt(sum / meter.buf.length);
+  }
+  meter.mic *= 0.85; // the capture worklet only reports every few tens of ms; let the bar fall in between
+  level($("micLevel"), meter.mic);
+  level($("agentLevel"), agent);
+  Orb.levels.mic = Math.min(1, Math.sqrt(meter.mic) * 2.2);
+  Orb.levels.agent = Math.min(1, Math.sqrt(agent) * 2.2);
+  meter.raf = requestAnimationFrame(meterTick);
+}
+function stopMeter() {
+  if (meter.raf) cancelAnimationFrame(meter.raf);
+  meter.raf = 0;
+  meter.mic = 0;
+  Orb.levels.mic = Orb.levels.agent = 0;
+  level($("micLevel"), 0);
+  level($("agentLevel"), 0);
+}
+
+// Keep the phone screen on during a call (best effort; not every browser has it).
+async function holdScreen() {
+  try { call.wakeLock = await navigator.wakeLock?.request("screen"); } catch { /* denied or unsupported */ }
+}
+function releaseScreen() {
+  call.wakeLock?.release().catch(() => {});
+  call.wakeLock = null;
+}
+
 async function loadConfig() {
   const config = await (await fetch("/api/config")).json();
+  for (const el of document.querySelectorAll("[data-model]")) {
+    const name = el.dataset.model;
+    el.textContent = config.fake && ["atd", "thinker", "tts", "stt"].includes(name)
+      ? "Local fake" : config.scene_models?.[name] || "";
+  }
   $("mode").textContent = config.fake ? "FAKE services (no Modal)" : "Modal services";
   $("mode").className = `badge ${config.fake ? "fake" : "real"}`;
   $("costNote").textContent = config.fake
@@ -55,21 +186,23 @@ async function wake() {
 
 async function wakeOne(name, signal) {
   const t0 = performance.now();
+  const show = (status, text, bootText = text) => { service(name, status, text); bootRow(name, status, bootText); };
   const timer = setInterval(() => {
-    service(name, "wait", `starting… ${Math.round((performance.now() - t0) / 1000)} s`);
+    const s = Math.round((performance.now() - t0) / 1000);
+    show("wait", `starting… ${s} s`, `starting… ${s} s`);
   }, 1000);
-  service(name, "wait", "starting… 0 s");
+  show("wait", "starting… 0 s");
   try {
     const result = await (await fetch(`/api/wake/${name}`, { method: "POST", signal })).json();
     if (!result.ok) throw new Error(result.error);
-    service(name, "ok", `ready (answered after ${result.seconds[name]} s)`);
+    show("ok", `ready (answered after ${result.seconds[name]} s)`, `ready · ${result.seconds[name]} s`);
     return true;
   } catch (err) {
     if (err.name === "AbortError") {
-      service(name, "", "–");
+      show("", "–");
       return false;
     }
-    service(name, "bad", "not reachable");
+    show("bad", "not reachable");
     logLine(`${name} wake failed: ${err.message}`, "error");
     return false;
   } finally {
@@ -77,29 +210,48 @@ async function wakeOne(name, signal) {
   }
 }
 
-async function startAudio() {
+// Phones only start an AudioContext inside a tap, so this runs first in the click handler, before any await.
+function createContexts() {
   call.micCtx = new AudioContext({ sampleRate: 16000 });
   call.playerCtx = new AudioContext({ sampleRate: 24000 });
+  call.micCtx.resume().catch(() => {});
+  call.playerCtx.resume().catch(() => {});
+}
+
+async function startAudio() {
+  if (!navigator.mediaDevices?.getUserMedia) {
+    throw new Error("the microphone needs a secure page: open this app over https:// (or localhost)");
+  }
   await call.micCtx.audioWorklet.addModule("/static/capture-worklet.js");
   await call.playerCtx.audioWorklet.addModule("/static/player-worklet.js");
   call.stream = await navigator.mediaDevices.getUserMedia({
     audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
   });
+  setMuted(call.muted); // a mute chosen before the stream existed still applies
   const source = call.micCtx.createMediaStreamSource(call.stream);
   call.capture = new AudioWorkletNode(call.micCtx, "capture");
   const mute = call.micCtx.createGain();
   mute.gain.value = 0;
   source.connect(call.capture).connect(mute).connect(call.micCtx.destination);
   call.capture.port.onmessage = (event) => {
-    level($("micLevel"), event.data.rms);
+    meter.mic = Math.max(meter.mic, event.data.rms);
     if (call.ready && call.ws && call.ws.readyState === WebSocket.OPEN) call.ws.send(event.data.pcm);
   };
   call.player = new AudioWorkletNode(call.playerCtx, "player", { outputChannelCount: [1] });
   call.player.connect(call.playerCtx.destination);
+  call.analyser = call.playerCtx.createAnalyser();
+  call.analyser.fftSize = 1024;
+  meter.buf = new Float32Array(call.analyser.fftSize);
+  call.player.connect(call.analyser);
+  if (!meter.raf) meter.raf = requestAnimationFrame(meterTick);
   call.player.port.onmessage = (event) => {
     const msg = event.data;
     if (msg.type !== "played" && msg.type !== "paused") return;
-    if (!msg.playing) level($("agentLevel"), 0);
+    if (msg.type === "played") {
+      call.playing = msg.playing;
+      SceneView.playback(msg.playing);
+      if (!msg.playing) settleAfterReply();
+    }
     if (call.ws && call.ws.readyState === WebSocket.OPEN) {
       call.ws.send(JSON.stringify({ type: msg.type, id: msg.id, samples: msg.samples }));
     }
@@ -109,13 +261,15 @@ async function startAudio() {
 function playAgent(buffer) {
   const pcm = new Int16Array(buffer);
   const samples = new Float32Array(pcm.length);
-  let sum = 0;
-  for (let i = 0; i < pcm.length; i++) {
-    samples[i] = pcm[i] / 32768;
-    sum += samples[i] * samples[i];
-  }
-  if (!call.playbackPaused) level($("agentLevel"), Math.sqrt(sum / Math.max(1, pcm.length)));
+  for (let i = 0; i < pcm.length; i++) samples[i] = pcm[i] / 32768;
   call.player.port.postMessage({ type: "push", samples }, [samples.buffer]);
+}
+
+// The agent counts as speaking until the last of its audio has played, not until the backend finished
+// generating it (speech is generated faster than it is played, so the two can be many seconds apart).
+function settleAfterReply() {
+  if (!call.replyDone || call.playing || call.playbackPaused || !call.ready) return;
+  if (call.phase === "agent" || call.phase === "thinking") setState("listening");
 }
 
 function stopWaiting(reply) {
@@ -126,6 +280,7 @@ function stopWaiting(reply) {
 }
 
 function onEvent(ev) {
+  SceneView.event(ev);
   switch (ev.type) {
     case "ready":
       call.ready = true;
@@ -144,17 +299,20 @@ function onEvent(ev) {
     case "turn":
       logLine(`${ev.event}${ev.how ? ` (${ev.how})` : ""}${ev.trigger ? ` (${ev.trigger})` : ""} @ ${ev.end_ms} ms`);
       if (ev.event === "turn_start") {
+        Orb.setCaption("");
         if (!youTurn) youTurn = addTurn("you", "You");
         youTurn.querySelector(".body").textContent = "speaking…";
-        setState("you are speaking");
+        setState("you");
       } else if (ev.event === "turn_end") {
-        setState("agent is thinking");
+        setState("thinking");
       }
       break;
     case "reply_start": {
       if (youTurn) youTurn.querySelector(".body").textContent = `${ev.caller_audio_s} s of audio sent to the Thinker`;
       const lastYouTurn = youTurn;
       youTurn = null;
+      Orb.setCaption("");
+      call.replyDone = false;
       const el = addTurn("agent", `Agent · reply ${ev.reply}`);
       const waiting = document.createElement("div");
       waiting.className = "metrics";
@@ -166,7 +324,7 @@ function onEvent(ev) {
       break;
     }
     case "segment":
-      if (!call.playbackPaused) setState("agent is speaking");
+      if (!call.playbackPaused) setState("agent");
       break;
     case "transcript": {
       const reply = replies.get(ev.reply);
@@ -184,6 +342,7 @@ function onEvent(ev) {
         body.append(reply.text);
       }
       reply.text.textContent = ev.text;
+      Orb.setCaption(ev.text);
       $("transcript").scrollTop = $("transcript").scrollHeight;
       break;
     }
@@ -203,10 +362,8 @@ function onEvent(ev) {
       if (ev.type === "resume") {
         if (youTurn) youTurn.remove();
         youTurn = null;
-        setState("agent is speaking");
+        setState("agent");
         logLine(`agent resumed after ${ev.paused_ms} ms`);
-      } else {
-        level($("agentLevel"), 0);
       }
       break;
     case "barge_in": {
@@ -241,7 +398,8 @@ function onEvent(ev) {
       line.className = "metrics";
       line.textContent = `after turn end: ${parts.join(" · ")}`;
       reply.el.append(line);
-      if (!call.playbackPaused) setState("listening");
+      call.replyDone = true; // the reply is fully generated, but its audio may still be playing
+      settleAfterReply();
       break;
     }
     case "sources": {
@@ -368,14 +526,36 @@ function resetTranscriptState() {
 
 async function connect() {
   $("connect").disabled = true;
+  createContexts(); // first, inside the tap
+  resetBoot();
+  holdScreen();
   resetTranscriptState();
   $("transcript").replaceChildren();
+  const empty = document.createElement("div");
+  empty.className = "transcript-empty";
+  empty.textContent = "Waiting for the conversation to begin.";
+  $("transcript").append(empty);
+  Orb.setCaption("");
+  SceneView.clear();
   try {
     const config = await loadConfig();
-    if (config.fake) for (const name of ["atd", "thinker", "tts"]) service(name, "ok", "fake");
+    if (config.fake) {
+      boot.fakeHold = true;
+      setDock(call.phase || "idle");
+      for (const name of ["atd", "thinker", "tts"]) {
+        service(name, "ok", "fake");
+        bootRow(name, "ok", "fake");
+      }
+      boot.fakeTimer = setTimeout(() => {
+        boot.fakeTimer = null;
+        boot.fakeHold = false;
+        setDock(call.phase || "idle");
+      }, 5000);
+    }
     else {
       // The microphone and the call start only once all three services answer.
-      setState("waking services…");
+      setState("waking");
+      boot.real = true;
       $("hangup").disabled = false; // lets the caller give up while waiting
       const attempt = call.attempt = (call.attempt || 0) + 1;
       const failed = await wake();
@@ -398,6 +578,7 @@ async function connect() {
     $("hangup").disabled = false;
   } catch (err) {
     logLine(`cannot start: ${err.message}`, "error");
+    showBootError(err.message);
     await hangup();
   }
 }
@@ -405,8 +586,12 @@ async function connect() {
 async function hangup() {
   if (call.hangingUp) return;
   call.hangingUp = true;
+  clearTimeout(boot.fakeTimer);
+  boot.fakeTimer = null;
+  boot.fakeHold = false;
   $("hangup").disabled = true;
   call.ready = false;
+  SceneView.end();
   call.attempt = (call.attempt || 0) + 1;
   if (call.wakeAbort) { call.wakeAbort.abort(); call.wakeAbort = null; }
   if (call.ws) { const ws = call.ws; call.ws = null; ws.onclose = null; ws.close(); }
@@ -415,10 +600,12 @@ async function hangup() {
   resetTranscriptState();
   if (call.stream) call.stream.getTracks().forEach((t) => t.stop());
   for (const ctx of [call.micCtx, call.playerCtx]) if (ctx) await ctx.close().catch(() => {});
-  Object.assign(call, { micCtx: null, playerCtx: null, stream: null, capture: null, player: null });
-  level($("micLevel"), 0);
-  level($("agentLevel"), 0);
-  setState("stopping containers…");
+  Object.assign(call, { playing: false, replyDone: false, micCtx: null, playerCtx: null, stream: null, capture: null, player: null, analyser: null });
+  stopMeter();
+  setMuted(false);
+  releaseScreen();
+  Orb.setCaption("");
+  setState("stopping");
   try {
     const res = await (await fetch("/api/hangup", { method: "POST" })).json();
     if (!res.ok) throw new Error(res.error || "failed to stop containers");

@@ -76,8 +76,21 @@ async def index(_request: web.Request) -> web.FileResponse:
 
 async def config(request: web.Request) -> web.Response:
     settings: Settings = request.app["settings"]
+    planner = settings.research_planner
+    if planner == "auto":
+        planner = "gemini" if settings.gemini_api_key else "anthropic" if settings.anthropic_api_key else "none"
+    if (planner == "gemini" and not settings.gemini_api_key) or (planner == "anthropic" and not settings.anthropic_api_key):
+        planner = "none"
+    plan_model = settings.research_plan_model if planner == "gemini" else settings.research_model if planner == "anthropic" else "No model"
+    research_model = settings.research_model if settings.anthropic_api_key else "No model configured"
     return web.json_response({"fake": request.app["fake"], "voice": settings.tts_voice,
-                              "language": settings.tts_language})
+                              "language": settings.tts_language, "scene_models": {
+                                  "atd": "Realtime1-Mini ATD", "thinker": settings.thinker_model.rsplit("/", 1)[-1],
+                                  "tts": "Qwen3-TTS 1.7B", "stt": "Whisper large-v3-turbo",
+                                  "plan": plan_model, "search": "Brave Search", "select_articles": research_model + " · optional",
+                                  "fetch_article": "Article extractor", "assess_evidence": research_model,
+                                  "answer": research_model, "tool": "Session orchestrator", "playback": "Browser audio",
+                              }})
 
 
 async def prompts(_request: web.Request) -> web.Response:

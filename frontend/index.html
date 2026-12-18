@@ -2,94 +2,48 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#ffffff">
 <title>Realtime1-Mini voice agent</title>
-<style>
-  :root { color-scheme: light; --bg:#f5f7fa; --panel:#ffffff; --line:#dce1ea; --text:#161b26; --dim:#5c667a; --accent:#2563eb; --ok:#16a34a; --warn:#b45309; --bad:#dc2626; }
-  * { box-sizing: border-box; }
-  body { margin:0; font:14px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background:var(--bg); color:var(--text); }
-  header { display:flex; align-items:center; gap:12px; padding:14px 20px; background:var(--panel); border-bottom:1px solid var(--line); }
-  header h1 { font-size:16px; margin:0; font-weight:600; }
-  .badge { font-size:11px; padding:2px 8px; border-radius:999px; border:1px solid var(--line); background:#f8fafc; color:var(--dim); }
-  .badge.fake { color:var(--warn); border-color:#f59e0b; background:#fffbeb; }
-  .badge.real { color:var(--accent); border-color:#93c5fd; background:#eff6ff; }
-  main { display:grid; grid-template-columns: 1fr 340px; gap:16px; padding:16px 20px; }
-  section { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px; box-shadow:0 1px 2px rgba(15, 23, 42, 0.04); }
-  h2 { font-size:12px; text-transform:uppercase; letter-spacing:.06em; color:var(--dim); margin:0 0 10px; font-weight:600; }
-  button { font:inherit; padding:8px 16px; border-radius:8px; border:1px solid var(--line); background:#f1f4f9; color:var(--text); cursor:pointer; }
-  button:hover:not(:disabled) { background:#e5eaf2; }
-  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
-  button.primary:hover:not(:disabled) { background:#1d4ed8; border-color:#1d4ed8; }
-  button:disabled { opacity:.45; cursor:default; }
-  .controls { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
-  .note { color:var(--dim); font-size:12px; margin-top:8px; }
-  .services { display:grid; grid-template-columns: auto 1fr; gap:4px 12px; font-size:13px; }
-  .dot { display:inline-block; width:8px; height:8px; border-radius:50%; background:#cbd5e1; margin-right:6px; }
-  .dot.ok { background:var(--ok); } .dot.wait { background:var(--warn); } .dot.bad { background:var(--bad); }
-  .meters { display:grid; grid-template-columns: 70px 1fr; gap:6px 10px; align-items:center; margin-top:12px; font-size:12px; color:var(--dim); }
-  .bar { height:8px; background:#e9edf4; border-radius:4px; overflow:hidden; }
-  .bar > div { height:100%; width:0; background:var(--ok); transition: width .08s linear; }
-  .bar.agent > div { background:var(--accent); }
-  #transcript { height:58vh; overflow-y:auto; display:flex; flex-direction:column; gap:10px; }
-  #transcript a { color:var(--accent); }
-  .turn { border-left:3px solid var(--line); padding:4px 10px; }
-  .turn.you { border-color:var(--ok); color:var(--dim); }
-  .turn.agent { border-color:var(--accent); }
-  .turn .who { font-size:11px; color:var(--dim); margin-bottom:2px; }
-  .seg { margin-right:4px; }
-  .seg.cut { text-decoration: line-through; color:var(--dim); }
-  .emo { font-size:10px; padding:1px 6px; border-radius:999px; background:#eef2ff; color:#3730a3; margin-right:4px; vertical-align:1px; }
-  .metrics { font-size:11px; color:var(--dim); margin-top:3px; }
-  .error { color:var(--bad); }
-  #log { height:30vh; overflow-y:auto; font:11px/1.4 ui-monospace, Menlo, monospace; color:var(--dim); white-space:pre-wrap; }
-  #state { font-size:13px; }
-  select, textarea { font:inherit; background:#ffffff; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:6px 8px; }
-  #persona { width:100%; height:22vh; margin-top:8px; resize:vertical; font:12px/1.45 ui-monospace, Menlo, monospace; background:#f8fafc; }
-  #outputRules { white-space:pre-wrap; font:11px/1.4 ui-monospace, Menlo, monospace; color:var(--dim); margin-top:6px; }
-  #promptStatus.dirty { color:var(--warn); }
-</style>
+<link rel="stylesheet" href="/static/style.css">
 </head>
-<body>
-<header>
-  <h1>Realtime1-Mini voice agent</h1>
+<body data-view="orb">
+<header class="topbar">
+  <button id="menuBtn" class="icon-btn" aria-label="Open settings" aria-controls="drawer" aria-expanded="false">
+    <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><path d="M3 5h14M3 10h14M3 15h14" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+  </button>
+  <h1>Realtime1-Mini</h1>
   <span id="mode" class="badge">…</span>
-  <span id="state" class="badge">idle</span>
+  <span class="spacer"></span>
+  <span id="state" class="badge state">idle</span>
 </header>
-<main>
-  <div style="display:flex; flex-direction:column; gap:16px; min-width:0;">
-    <section>
-      <h2>Conversation</h2>
-      <div id="transcript"></div>
-    </section>
+
+<div class="shell">
+  <aside id="drawer" class="drawer" aria-label="Settings">
+    <div class="drawer-head">
+      <strong>Settings</strong>
+      <button id="closeDrawer" class="icon-btn" aria-label="Close settings">
+        <svg width="18" height="18" viewBox="0 0 20 20" aria-hidden="true"><path d="M5 5l10 10M15 5L5 15" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+
     <section>
       <h2>System prompt</h2>
       <div class="controls">
-        <select id="preset"></select>
-        <button id="applyPrompt">Apply</button>
-        <button id="resetPrompt">Reset to preset</button>
-        <span id="promptStatus" class="note" style="margin:0"></span>
+        <select id="preset" aria-label="Prompt preset"></select>
       </div>
-      <textarea id="persona" spellcheck="false"></textarea>
+      <textarea id="persona" spellcheck="false" aria-label="System prompt text"></textarea>
+      <div class="controls">
+        <button id="applyPrompt" class="primary">Apply</button>
+        <button id="resetPrompt">Reset to preset</button>
+      </div>
+      <div id="promptStatus" class="note"></div>
       <details class="note">
         <summary>Always appended by the backend (speech rules)</summary>
         <div id="outputRules"></div>
       </details>
     </section>
-  </div>
-  <div style="display:flex; flex-direction:column; gap:16px;">
-    <section>
-      <h2>Call</h2>
-      <div class="controls">
-        <button id="connect" class="primary">Start call</button>
-        <button id="hangup" disabled>Hang up</button>
-      </div>
-      <div class="note" id="costNote"></div>
-      <div class="note">Use headphones: the agent should not hear itself.</div>
-      <div class="meters">
-        <span>you</span><div class="bar"><div id="micLevel"></div></div>
-        <span>agent</span><div class="bar agent"><div id="agentLevel"></div></div>
-      </div>
-    </section>
+
     <section>
       <h2>Services</h2>
       <div class="services">
@@ -97,13 +51,107 @@
         <span><span class="dot" id="dot-thinker"></span>Thinker</span><span id="svc-thinker">–</span>
         <span><span class="dot" id="dot-tts"></span>TTS</span><span id="svc-tts">–</span>
       </div>
+      <div class="note" id="costNote"></div>
+      <div class="meters" aria-hidden="true">
+        <span>you</span><div class="bar"><div id="micLevel"></div></div>
+        <span>agent</span><div class="bar agent"><div id="agentLevel"></div></div>
+      </div>
     </section>
+
     <section>
-      <h2>Turn detection</h2>
+      <h2>Turn detection log</h2>
       <div id="log"></div>
     </section>
-  </div>
-</main>
+  </aside>
+  <div id="backdrop" class="backdrop"></div>
+
+  <main class="stage">
+    <nav class="tabs" role="tablist" aria-label="View">
+      <button role="tab" data-view="orb" aria-selected="true">Orb</button>
+      <button role="tab" data-view="transcript" aria-selected="false">Transcript</button>
+      <button role="tab" data-view="scene" aria-selected="false"><span class="long">Behind the scenes</span><span class="short">Backstage</span></button>
+    </nav>
+
+    <div class="views">
+      <div id="boot" class="boot" hidden role="status" aria-live="polite">
+        <div class="boot-card">
+          <h3 id="bootTitle">Starting the call…</h3>
+          <p class="boot-note">Usually takes 30 seconds to 1 minute. A cold start can take up to 5 minutes. The agent will let you know when it's ready.</p>
+          <ul class="boot-list">
+            <li id="boot-atd"><span class="dot"></span><span class="boot-name">ATD<small>turn detection</small></span><span class="boot-text">–</span></li>
+            <li id="boot-thinker"><span class="dot"></span><span class="boot-name">Thinker<small>reasoning model</small></span><span class="boot-text">–</span></li>
+            <li id="boot-tts"><span class="dot"></span><span class="boot-name">TTS<small>speech synthesis</small></span><span class="boot-text">–</span></li>
+          </ul>
+          <div id="bootSummary" class="boot-summary">0 of 3 ready</div>
+          <p id="bootError" class="boot-error" hidden></p>
+          <button id="bootDismiss" hidden>Close</button>
+        </div>
+      </div>
+      <section id="view-orb" class="view orb-view" role="tabpanel">
+        <canvas id="orb" aria-hidden="true"></canvas>
+        <div class="orb-text">
+          <div id="orbState" class="orb-state">idle</div>
+          <div id="orbCaption" class="orb-caption"></div>
+        </div>
+      </section>
+
+      <section id="view-transcript" class="view" role="tabpanel" hidden>
+        <div id="transcript"><div class="transcript-empty">Start a call to see the conversation here.</div></div>
+      </section>
+
+      <section id="view-scene" class="view" role="tabpanel" hidden>
+        <div class="scene-content">
+          <div class="scene-flow" aria-label="Conversation processing">
+            <article class="scene-card" id="scene-atd"><h3>ATD</h3><span class="scene-model" data-model="atd"></span><div class="scene-status"><span class="scene-dot"></span><span class="scene-label">Offline</span></div></article>
+            <div class="scene-connector" aria-hidden="true"><span>→</span></div>
+            <article class="scene-card" id="scene-thinker"><h3>Thinker</h3><span class="scene-model" data-model="thinker"></span><div class="scene-status"><span class="scene-dot"></span><span class="scene-label">Offline</span></div></article>
+            <div class="scene-connector" aria-hidden="true"><span>→</span></div>
+            <article class="scene-card" id="scene-tts"><h3>TTS</h3><span class="scene-model" data-model="tts"></span><div class="scene-status"><span class="scene-dot"></span><span class="scene-label">Offline</span></div></article>
+          </div>
+          <div class="scene-branches" aria-label="Tool and research processing">
+            <div class="scene-branch-root"><div class="scene-step" data-step="tool"><span>Tool call</span><span class="scene-model" data-model="tool"></span><span class="scene-step-state">Waiting</span></div></div>
+            <div class="scene-research-grid">
+              <div class="scene-step" data-step="plan"><span>Plan search</span><span class="scene-model" data-model="plan"></span><span class="scene-step-state">Waiting</span></div>
+              <div class="scene-step" data-step="search"><span>Web search</span><span class="scene-model" data-model="search"></span><span class="scene-step-state">Waiting</span></div>
+              <div class="scene-step" data-step="select_articles"><span>Select sources</span><span class="scene-model" data-model="select_articles"></span><span class="scene-step-state">Waiting</span></div>
+              <div class="scene-step" data-step="fetch_article"><span>Read sources</span><span class="scene-model" data-model="fetch_article"></span><span class="scene-step-state">Waiting</span></div>
+              <div class="scene-step" data-step="assess_evidence"><span>Check evidence</span><span class="scene-model" data-model="assess_evidence"></span><span class="scene-step-state">Waiting</span></div>
+              <div class="scene-step" data-step="answer"><span>Prepare answer</span><span class="scene-model" data-model="answer"></span><span class="scene-step-state">Waiting</span></div>
+            </div>
+          </div>
+          <div class="scene-aux"><div class="scene-step" data-step="stt"><span>Transcription</span><span class="scene-model" data-model="stt"></span><span class="scene-step-state">Waiting</span></div><div class="scene-step" id="scene-playback"><span>Playback</span><span class="scene-model" data-model="playback"></span><span class="scene-step-state">Waiting</span></div></div>
+          <div class="scene-now"><div class="scene-now-heading">HAPPENING NOW <button id="sceneExpand" class="scene-expand" type="button" aria-expanded="false" aria-controls="sceneHistory">Expand</button></div><div id="sceneHistory" class="scene-history-list" role="log" aria-label="Activity history" aria-live="polite"></div></div>
+        </div>
+      </section>
+    </div>
+
+    <footer class="callbar" id="callbar" data-call="idle">
+      <div class="call-status"><span id="callStatus">Ready to call</span><span id="callTimer" class="call-timer" hidden>00:00</span></div>
+      <div class="call-actions">
+        <div class="dial" id="muteWrap" hidden>
+          <button id="mute" class="dial-btn mute" aria-pressed="false" aria-label="Mute microphone">
+            <svg class="mic-on" viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path fill="currentColor" d="M12 14c1.66 0 3-1.34 3-3V5c0-1.66-1.34-3-3-3S9 3.34 9 5v6c0 1.66 1.34 3 3 3zm5.91-3c-.49 0-.9.36-.98.85C16.52 14.2 14.47 16 12 16s-4.52-1.8-4.93-4.15c-.08-.49-.49-.85-.98-.85-.61 0-1.09.54-1 1.14.49 3 2.89 5.35 5.91 5.78V20c0 .55.45 1 1 1s1-.45 1-1v-2.08c3.02-.43 5.42-2.78 5.91-5.78.1-.6-.39-1.14-1-1.14z"/></svg>
+            <svg class="mic-off" viewBox="0 0 24 24" width="26" height="26" aria-hidden="true"><path fill="currentColor" d="M19 11c0 1.19-.34 2.3-.9 3.28l-1.23-1.23c.27-.62.43-1.31.43-2.05H19zm-4 .16L9 5.18V5c0-1.66 1.34-3 3-3s3 1.34 3 3v6c0 .06-.01.11-.01.16zM4.27 3L3 4.27l6.01 6.01V11c0 1.66 1.33 3 2.99 3 .22 0 .44-.03.65-.08l1.66 1.66c-.71.33-1.5.52-2.31.52-2.76 0-5.3-2.1-5.3-5.1H5c0 3.41 2.72 6.23 6 6.72V21h2v-3.28c.91-.13 1.77-.45 2.54-.9L19.73 21 21 19.73 4.27 3z"/></svg>
+          </button>
+          <span class="dial-label" id="muteLabel">Mute</span>
+        </div>
+        <div class="dial" id="connectWrap">
+          <button id="connect" class="dial-btn call" aria-label="Start call"><svg viewBox="0 0 24 24" width="30" height="30" aria-hidden="true"><path fill="currentColor" d="M6.62 10.79c1.44 2.83 3.76 5.14 6.59 6.59l2.2-2.2c.27-.27.67-.36 1.02-.24 1.12.37 2.33.57 3.57.57.55 0 1 .45 1 1V20c0 .55-.45 1-1 1-9.39 0-17-7.61-17-17 0-.55.45-1 1-1h3.5c.55 0 1 .45 1 1 0 1.25.2 2.45.57 3.57.11.35.03.74-.25 1.02l-2.2 2.2z"/></svg></button>
+          <span class="dial-label">Start call</span>
+        </div>
+        <div class="dial" id="hangupWrap" hidden>
+          <button id="hangup" class="dial-btn end" disabled aria-label="End call"><svg viewBox="0 0 24 24" width="30" height="30" aria-hidden="true"><path fill="currentColor" d="M6.62 10.79c1.44 2.83 3.76 5.14 6.59 6.59l2.2-2.2c.27-.27.67-.36 1.02-.24 1.12.37 2.33.57 3.57.57.55 0 1 .45 1 1V20c0 .55-.45 1-1 1-9.39 0-17-7.61-17-17 0-.55.45-1 1-1h3.5c.55 0 1 .45 1 1 0 1.25.2 2.45.57 3.57.11.35.03.74-.25 1.02l-2.2 2.2z"/></svg></button>
+          <span class="dial-label" id="hangupLabel">End</span>
+        </div>
+      </div>
+      <div class="note call-note">Use headphones: the agent should not hear itself.</div>
+    </footer>
+  </main>
+</div>
+
+<script src="/static/orb.js"></script>
+<script src="/static/scene-view.js"></script>
+<script src="/static/layout.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>
