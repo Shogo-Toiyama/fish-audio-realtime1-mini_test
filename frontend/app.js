@@ -631,5 +631,32 @@ async function hangup() {
 
 $("connect").onclick = connect;
 $("hangup").onclick = hangup;
-loadConfig().catch(() => {});
-loadPrompts().catch((err) => logLine(`cannot load prompts: ${err.message}`, "error"));
+function startApp() {
+  $("lock").hidden = true;
+  loadConfig().catch(() => {});
+  loadPrompts().catch((err) => logLine(`cannot load prompts: ${err.message}`, "error"));
+}
+
+// The page and its scripts are public so the orb shows behind the password prompt; the API needs the login cookie.
+$("lockForm").onsubmit = async (event) => {
+  event.preventDefault();
+  const error = $("lockError");
+  error.hidden = true;
+  try {
+    const res = await fetch("/login", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ password: $("lockPassword").value }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error || `HTTP ${res.status}`);
+    startApp();
+  } catch (err) {
+    error.textContent = err.message;
+    error.hidden = false;
+    $("lockPassword").select();
+  }
+};
+fetch("/api/auth").then((res) => res.json()).catch(() => ({ required: false })).then((auth) => {
+  if (!auth.required || auth.authenticated) startApp();
+  else $("lockPassword").focus();
+});

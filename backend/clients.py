@@ -30,7 +30,8 @@ class TurnDetector:
 
     @classmethod
     async def open(cls, http: aiohttp.ClientSession, settings: Settings) -> "TurnDetector":
-        ws = await http.ws_connect(settings.atd_ws_url, heartbeat=20, max_msg_size=1 << 24)
+        ws = await http.ws_connect(settings.atd_ws_url, heartbeat=20, max_msg_size=1 << 24,
+                                   headers=settings.modal_headers)
         return cls(ws)
 
     async def send_audio(self, pcm: bytes) -> None:
@@ -115,7 +116,8 @@ class Thinker:
         # first_chunk (the server's first SSE event), first (first spoken text).
         async with activity.span(purpose=self.purpose, body_kb=len(payload) // 1024, encode_ms=encode_ms,
                                  **request_summary(body)), \
-                self.http.post(self.url, data=payload, headers={"Content-Type": "application/json"},
+                self.http.post(self.url, data=payload,
+                               headers={"Content-Type": "application/json", **self.settings.modal_headers},
                                timeout=timeout) as reply:
             await activity.once("headers", status=reply.status)
             if reply.status != 200:
@@ -166,7 +168,8 @@ class Transcriber:
             return None
         body = {"audio": base64.b64encode(pcm).decode(), "sample_rate": 16000,
                 "language": self.settings.stt_language or None}
-        async with self.http.post(self.url, json=body, timeout=aiohttp.ClientTimeout(total=30)) as reply:
+        async with self.http.post(self.url, json=body, headers=self.settings.modal_headers,
+                                  timeout=aiohttp.ClientTimeout(total=30)) as reply:
             if reply.status == 404:  # a TTS host deployed before Whisper was added
                 self.available = False
                 log.warning("TTS host has no /v1/audio/transcriptions; caller turns stay audio only")
@@ -184,7 +187,7 @@ class Speech:
         self.url = settings.tts_url.rstrip("/") + "/v1/audio/speech"
 
     async def connect_live(self):
-        return await self.http.ws_connect(self.url + "/stream", heartbeat=20)
+        return await self.http.ws_connect(self.url + "/stream", heartbeat=20, headers=self.settings.modal_headers)
 
     @staticmethod
     def frame_budget(text: str) -> int:
@@ -204,7 +207,7 @@ class Speech:
         }
         timeout = aiohttp.ClientTimeout(total=None, sock_connect=30, sock_read=60)
         carry = b""
-        async with self.http.post(self.url, json=body, timeout=timeout) as reply:
+        async with self.http.post(self.url, json=body, headers=self.settings.modal_headers, timeout=timeout) as reply:
             if reply.status != 200:
                 raise ServiceError(f"TTS HTTP {reply.status}: {(await reply.text())[:300]}")
             async for chunk in reply.content.iter_any():
@@ -224,7 +227,8 @@ async def wake_one(http: aiohttp.ClientSession, settings: Settings, name: str) -
 
     base = {"thinker": settings.thinker_url, "tts": settings.tts_url, "atd": settings.atd_url}[name]
     t0 = time.monotonic()
-    async with http.get(base.rstrip("/") + SERVICE_HEALTH[name], timeout=aiohttp.ClientTimeout(total=900)) as reply:
+    async with http.get(base.rstrip("/") + SERVICE_HEALTH[name], headers=settings.modal_headers,
+                        timeout=aiohttp.ClientTimeout(total=900)) as reply:
         await reply.read()
         if reply.status != 200:
             raise ServiceError(f"{name} health HTTP {reply.status}")

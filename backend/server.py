@@ -17,6 +17,8 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import time
@@ -59,6 +61,60 @@ class WebSocketOutput:
     def close(self) -> None:
         if self.log_file:
             self.log_file.close()
+
+
+COOKIE = "fish_session"
+COOKIE_MAX_AGE = 7 * 24 * 3600
+
+
+def _session_token(password: str) -> str:
+    """The cookie value: derived from the password, so changing the password signs everyone out."""
+    return hmac.new(password.encode(), b"fish-voice-session-v1", hashlib.sha256).hexdigest()
+
+
+def _authorized(request: web.Request, password: str) -> bool:
+    return hmac.compare_digest(request.cookies.get(COOKIE, ""), _session_token(password))
+
+
+@web.middleware
+async def require_password(request: web.Request, handler):
+    """Everything but the page itself needs the session cookie; with no APP_PASSWORD set the app is open (local use).
+
+    The page and /static/ stay public so the orb shows behind the password prompt; they hold no secrets."""
+    password = request.app["settings"].app_password
+    public = (request.method == "GET" and request.path == "/") or request.path.startswith("/static/") \
+        or request.path in ("/login", "/api/auth")
+    if not password or public or _authorized(request, password):
+        return await handler(request)
+    raise web.HTTPUnauthorized(text="login required")
+
+
+async def auth_status(request: web.Request) -> web.Response:
+    password = request.app["settings"].app_password
+    return web.json_response({"required": bool(password), "authenticated": not password or _authorized(request, password)})
+
+
+async def login(request: web.Request) -> web.Response:
+    password = request.app["settings"].app_password
+    if not password:
+        return web.json_response({"ok": True})
+    failures: list[float] = request.app["login_failures"]
+    now = time.monotonic()
+    failures[:] = [t for t in failures if now - t < 60]
+    if len(failures) >= 10:  # all clients together: a guessing run is slowed to ten tries a minute
+        return web.json_response({"ok": False, "error": "Too many attempts. Wait a minute."}, status=429)
+    try:
+        given = str((await request.json()).get("password", ""))
+    except (ValueError, AttributeError):
+        given = ""
+    if not hmac.compare_digest(hashlib.sha256(given.encode()).digest(), hashlib.sha256(password.encode()).digest()):
+        failures.append(now)
+        await asyncio.sleep(1)
+        return web.json_response({"ok": False, "error": "Wrong password."}, status=401)
+    response = web.json_response({"ok": True})
+    response.set_cookie(COOKIE, _session_token(password), max_age=COOKIE_MAX_AGE, httponly=True, samesite="Lax",
+                        secure=request.secure or request.headers.get("X-Forwarded-Proto") == "https")
+    return response
 
 
 @web.middleware
@@ -197,10 +253,11 @@ def make_app(
     stop_containers=None,
     tools_factory=None,
 ) -> web.Application:
-    app = web.Application(middlewares=[revalidate_frontend])
+    app = web.Application(middlewares=[require_password, revalidate_frontend])
     app["settings"], app["fake"] = settings, fake
     app["runs"] = runs or Path(__file__).resolve().parent / "runs"
     app["active_sessions"] = set()
+    app["login_failures"] = []
     app["ready_services"] = set()  # services whose start-up check answered (see hangup)
     app["stop_containers"] = stop_containers or stop_modal_containers
     app["tools_factory"] = tools_factory
@@ -212,6 +269,8 @@ def make_app(
 
     app.cleanup_ctx.append(http_session)
     app.add_routes([
+        web.get("/api/auth", auth_status),
+        web.post("/login", login),
         web.get("/", index),
         web.get("/api/config", config),
         web.get("/api/prompts", prompts),

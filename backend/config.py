@@ -79,6 +79,19 @@ class Settings:
         if name.strip())
     modal_cli: str = _env("MODAL_CLI", "modal")
 
+    # Password for the web page (login form). Empty: no login, for local use and the fakes.
+    app_password: str = field(default_factory=lambda: _secret("APP_PASSWORD"), repr=False)
+    # Modal proxy auth token (Modal dashboard > Settings > Proxy Auth Tokens), sent to the three Modal services,
+    # which reject requests without it once deployed with requires_proxy_auth. Empty: send nothing.
+    modal_proxy_key: str = field(default_factory=lambda: _secret("MODAL_PROXY_KEY"), repr=False)
+    modal_proxy_secret: str = field(default_factory=lambda: _secret("MODAL_PROXY_SECRET"), repr=False)
+
+    @property
+    def modal_headers(self) -> dict[str, str]:
+        if not (self.modal_proxy_key and self.modal_proxy_secret):
+            return {}
+        return {"Modal-Key": self.modal_proxy_key, "Modal-Secret": self.modal_proxy_secret}
+
     @property
     def atd_ws_url(self) -> str:
         return self.atd_url.replace("https://", "wss://").replace("http://", "ws://") + "/v1/atd/session?sr=16000"

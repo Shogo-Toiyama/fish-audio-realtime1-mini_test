@@ -352,7 +352,7 @@ class ThinkerServer:
     def stop_thinker(self) -> None:
         _stop_proc(getattr(self, "_proc", None), "thinker")
 
-    @modal.web_server(port=8003, startup_timeout=900)
+    @modal.web_server(port=8003, startup_timeout=900, requires_proxy_auth=True)
     def serve(self) -> None:
         """Expose OpenAI-compatible Thinker endpoints (/v1/chat/completions, /v1/models)."""
         pass
@@ -407,7 +407,7 @@ class TTSServer:
         self.whisper.warmup()
         print("FasterQwen3TTS and Whisper are ready for snapshot.")
 
-    @modal.asgi_app()
+    @modal.asgi_app(requires_proxy_auth=True)
     def serve(self):
         """Expose TTS endpoints (/v1/audio/speech, /v1/audio/voices, /health) and /v1/audio/transcriptions."""
         import sys
@@ -469,7 +469,7 @@ class ATDServer:
     def stop_atd(self) -> None:
         _stop_proc(getattr(self, "_proc", None), "atd")
 
-    @modal.web_server(port=9300, startup_timeout=600)
+    @modal.web_server(port=9300, startup_timeout=600, requires_proxy_auth=True)
     def serve(self) -> None:
         """Expose ATD WebSocket (/v1/atd/session) and /health."""
         pass

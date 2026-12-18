@@ -60,3 +60,8 @@ The live application runs across three layers:
 - `backend/` — Real-time session orchestrator, prompt/tool management, and web research pipeline.
 - `modal/` — Modal deployment definitions, `faster-qwen3-tts` / live WebSocket TTS server, and Whisper STT endpoint.
 - `docs/` — Architecture notes, experiment logs, and design plans.
+
+## Access control
+
+- **Web page**: set `APP_PASSWORD` in `backend/.env`. The page and `/static/` stay public, so `/` shows the orb blurred behind a password prompt; `/api/*` and `/ws` need the session cookie that `POST /login` sets (7 days, derived from the password, so changing the password signs everyone out). Unset = open (local use and `--fake`).
+- **Modal services**: all three are deployed with `requires_proxy_auth=True`. Create a token in the Modal dashboard (Settings → Proxy Auth Tokens) and put it in `backend/.env` as `MODAL_PROXY_KEY` (`wk-…`) and `MODAL_PROXY_SECRET` (`ws-…`); the backend sends them as `Modal-Key` / `Modal-Secret`. Redeploy the Modal apps (and re-create the snapshots) for the flag to take effect.

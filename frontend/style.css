@@ -343,3 +343,12 @@ select { width:100%; }
   .scene-history-list.expanded { height:200px; }
   .scene-history-row { gap:8px; padding:3px 0; min-height:21px; font-size:11px; }
 }
+
+/* ---------- password prompt over the blurred page */
+.lock { position:fixed; inset:0; z-index:100; display:flex; align-items:center; justify-content:center; padding:16px; background:rgba(255,255,255,.2); -webkit-backdrop-filter:blur(3px); backdrop-filter:blur(3px); }
+.lock-card { width:min(100%, 340px); display:flex; flex-direction:column; gap:12px; background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:20px; box-shadow:0 8px 30px rgba(15,23,42,.14); }
+.lock-card h3 { margin:0; font-size:16px; }
+.lock-card input { font:inherit; padding:11px 12px; border:1px solid var(--line); border-radius:10px; }
+.lock-card input:focus { outline:2px solid var(--accent); outline-offset:1px; }
+.lock-card button { padding:11px; }
+.lock-error { margin:0; color:var(--bad); font-size:13px; }
